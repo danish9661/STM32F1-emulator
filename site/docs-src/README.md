@@ -9,10 +9,10 @@ A full-system emulator for the **STM32F1 family** (STM32F103C8 "Blue Pill",
 STM32F105, GD32F103, Maple Mini, Nucleo-F103RB, etc.)
 that runs **real, unmodified Arduino / STM32Cube firmware** in Node.js or the browser.
 
-**~90M instructions/sec** headless (periph39 `200M` in `~2.2s`, lighter firmware `118–140M`, native Rust CPU + Rust peripherals in one WASM module with full MPU enforcement) and typically **55–80 MIPS in real Chromium** on a shared box (77–79 quiet; spiking past 110 when the host boosts — browser windows are frequency-dominated). The interactive page loop stays frame-budgeted.
+**~80–107 MIPS headless** on a quiet P-core, depending on the firmware (heaviest DFU bootloader ~80, the 24-peripheral test 88, CoreMark 106; the other shipped demos 50–107) — native Rust CPU + Rust peripherals in one WASM module with full MPU enforcement — and typically **55–80 MIPS in real Chromium** on a shared box (77–79 quiet; spiking past 110 when the host boosts — browser windows are frequency-dominated). The interactive page loop stays frame-budgeted. `node tests/mips.mjs <firmware.elf>` reproduces the number (CPU-time based, so a descheduled process cannot distort it).
 
 > **Project status: complete.** The emulator is feature-complete and stable —
-> every peripheral in scope is modeled and proven (764 unit checks, 39/39
+> every peripheral in scope is modeled and proven (797 unit checks, 39/39
 > real-firmware checks, GDB + SWD/JTAG debug, 8 chip variants, live browser
 > demos). What remains intentionally unmodeled is listed under
 > [Out of scope](docs/PERIPHERALS.md#out-of-scope-by-decision-not-by-omission);
@@ -504,7 +504,7 @@ RUSTFLAGS="--remap-path-prefix=$HOME=/build" \
 wasm-pack build --target web --out-dir pkg
 
 # Run tests
-node tests/test_all.mjs              # 764 unit asserts
+node tests/test_all.mjs              # 797 unit asserts
 node tests/canary.mjs                # 39/39 firmware checks (~25s)
 node tests/test_emulator_js.mjs      # browser run-loop path (200M, 39/39)
 node tests/test_chips.mjs            # chip variants (IDCODE per chip + GD32 boot)

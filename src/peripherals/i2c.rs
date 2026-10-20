@@ -325,6 +325,139 @@ impl I2c {
             sys.p.nvic.borrow_mut().set_intr_pending(self.irq_er);
         }
     }
+    /// Data-register read (offset 0x10). Outlined: the DR/SR2 paths need
+    /// locals and call out, and leaving them inline forced a stack frame on
+    /// EVERY I2C register read — including the hot SR1 status poll.
+    #[inline(never)]
+    fn read_dr(&mut self, sys: &System) -> u32 {
+            let mut v = self.dr;
+            // Capture before clearing: the single-byte master-RX keep-alive
+            // (STOP programmed right after ADDR, RM0008 N=1) reaches here as
+            // Idle + no device with the byte still held in RXNE.
+            let rxne_pending = self.sr1 & (1 << 6) != 0;
+            self.sr1 &= !(1 << 6); // Clear RXNE on DR read
+            self.sr1 &= !(1 << 2); // BTF clears on DR read (byte taken)
+            if matches!(self.state, I2cState::Active { is_read: true }) {
+                // Master receiver: device-backed or virtual-claim (JS-only
+                // slave). The queue wins either way; the device model (or
+                // released-SDA 0xFF for a dry virtual claim) is the fallback.
+                if self.active_device.is_some() || self.virtual_claim {
+                    let ch = self.i2c_channel();
+                    let qb = sys.i2c_take_rx(ch);
+                    self.rx_hold_queued = qb.is_some();
+                    let byte = match qb {
+                        Some(b) => b,
+                        None => match self.active_device {
+                            Some(idx) => self.devices[idx].device.borrow_mut().read(sys, ()) as u8,
+                            None => 0xFF,
+                        },
+                    };
+                    self.rx_reload(sys, byte);
+                }
+                } else if rxne_pending && matches!(self.state, I2cState::Idle) {
+                    // Master-RX STOP tail: the STOP handler already went Idle
+                    // with a byte held in RXNE (RM0008 N=1, or the HAL N>2
+                    // last-bytes drain which reads twice after STOP with no
+                    // further bus clocks).
+                    if self.rx_hold_queued {
+                        // The held byte came from the queue (address preload
+                        // or pipeline reload): it IS the received byte, so
+                        // return it instead of double-consuming the queue.
+                        // Still-queued bytes stay readable (RXNE re-armed)
+                        // for the drain-style tail; each byte emits exactly
+                        // one I2cRead.
+                        v = self.dr;
+                        sys.push_event(crate::system::VmEvent::I2cRead { channel: self.i2c_channel() });
+                        if let Some(nb) = sys.i2c_take_rx(self.i2c_channel()) {
+                            self.dr = nb as u32;
+                            self.sr1 |= 1 << 6; // RXNE
+                            self.rx_hold_queued = true;
+                        } else {
+                            self.rx_hold_queued = false;
+                        }
+                    } else {
+                        // Stale/device-held byte, late inject wins — virtual
+                        // hosts answer the I2cStart after the address-phase
+                        // preload. Single-shot: the transfer is over, this
+                        // read consumes.
+                        let byte = sys.i2c_take_rx(self.i2c_channel()).unwrap_or(v as u8);
+                        self.dr = byte as u32;
+                        v = byte as u32;
+                        self.rx_hold_queued = false;
+                        sys.push_event(crate::system::VmEvent::I2cRead { channel: self.i2c_channel() });
+                    }
+                }
+                self.fire_interrupts(sys);
+                v
+    }
+
+    /// SR2 read (offset 0x18): reading SR2 clears ADDR and advances the
+    /// address phase. Outlined for the same reason as `read_dr`.
+    #[inline(never)]
+    fn read_sr2(&mut self, sys: &System) -> u32 {
+            // Reading SR2 clears ADDR flag
+            if self.sr1_addr_flag {
+                self.sr1 &= !(1 << 1); // Clear ADDR
+                self.sr1_addr_flag = false;
+                // (is_master, is_read); slave setup is fully handled
+                // in its arm below, master continues in the shared block.
+                let addr_kind = match std::mem::replace(&mut self.state, I2cState::Idle) {
+                    I2cState::AddrSent { is_read } => {
+                        self.state = I2cState::Active { is_read };
+                        Some(is_read)
+                    }
+                    I2cState::SlaveAddr { is_read } => {
+                        // Slave addressing: MSL stays 0, BUSY set at
+                        // match; TRA follows direction. Read mode arms
+                        // TXE (firmware must load DR); write mode waits
+                        // for the first host byte (RXNE). No slave DMA.
+                        self.state = I2cState::SlaveActive { is_read };
+                        if is_read {
+                            self.sr1 |= 1 << 7; // TXE
+                            self.sr2 |= 1 << 2; // TRA=1 (transmitter)
+                        } else {
+                            self.sr2 &= !(1 << 2); // TRA=0 (receiver)
+                        }
+                        None
+                    }
+                    s => { self.state = s; None }
+                };
+                if let Some(is_read) = addr_kind {
+                    if is_read {
+                        self.sr1 |= 1 << 6; // RXNE
+                        self.sr2 &= !(1 << 2); // TRA=0 (receiver)
+                        // BTF arming for short host-served reads: with <=3
+                        // bytes queued the HAL N<=4 tail completes purely
+                        // through BTF (counts 4/3/2) without any DR read
+                        // ever occurring, so the reload path can't arm it.
+                        // N==1 is excluded via ACK==0 (HAL NACKs at ADDR
+                        // for a single byte, which then drains via RXNE).
+                        let ack = self.cr1 & (1 << 10) != 0;
+                        let served = self.active_device.is_some() || self.virtual_claim;
+                        if ack && served && sys.i2c_rx_len(self.i2c_channel()) <= 3 {
+                            self.sr1 |= 1 << 2; // BTF
+                        } else {
+                            self.sr1 &= !(1 << 2);
+                        }
+                        if self.cr2 & (1 << 11) != 0 {
+                            let ch = self.resolve_dma_channel(sys, false);
+                            if ch != 0 { sys.p.dma_request(sys, ch as u32); }
+                        }
+                    } else {
+                        self.sr1 |= 1 << 7; // TXE
+                        self.sr2 |= 1 << 2; // TRA=1 (transmitter)
+                        if self.cr2 & (1 << 11) != 0 {
+                            let ch = self.resolve_dma_channel(sys, true);
+                            if ch != 0 { sys.p.dma_request(sys, ch as u32); }
+                        }
+                    }
+                }
+                self.fire_interrupts(sys);
+            }
+            self.sr2
+    }
+
+
 }
 
 impl Peripheral for I2c {
@@ -357,134 +490,13 @@ impl Peripheral for I2c {
             0x1C => self.ccr,
             0x20 => self.trise,
             0x30 => self.pec as u32, // PECR: computed packet error code
-                0x10 => {
-                let mut v = self.dr;
-                // Capture before clearing: the single-byte master-RX keep-alive
-                // (STOP programmed right after ADDR, RM0008 N=1) reaches here as
-                // Idle + no device with the byte still held in RXNE.
-                let rxne_pending = self.sr1 & (1 << 6) != 0;
-                self.sr1 &= !(1 << 6); // Clear RXNE on DR read
-                self.sr1 &= !(1 << 2); // BTF clears on DR read (byte taken)
-                if matches!(self.state, I2cState::Active { is_read: true }) {
-                    // Master receiver: device-backed or virtual-claim (JS-only
-                    // slave). The queue wins either way; the device model (or
-                    // released-SDA 0xFF for a dry virtual claim) is the fallback.
-                    if self.active_device.is_some() || self.virtual_claim {
-                        let ch = self.i2c_channel();
-                        let qb = sys.i2c_take_rx(ch);
-                        self.rx_hold_queued = qb.is_some();
-                        let byte = match qb {
-                            Some(b) => b,
-                            None => match self.active_device {
-                                Some(idx) => self.devices[idx].device.borrow_mut().read(sys, ()) as u8,
-                                None => 0xFF,
-                            },
-                        };
-                        self.rx_reload(sys, byte);
-                    }
-                    } else if rxne_pending && matches!(self.state, I2cState::Idle) {
-                        // Master-RX STOP tail: the STOP handler already went Idle
-                        // with a byte held in RXNE (RM0008 N=1, or the HAL N>2
-                        // last-bytes drain which reads twice after STOP with no
-                        // further bus clocks).
-                        if self.rx_hold_queued {
-                            // The held byte came from the queue (address preload
-                            // or pipeline reload): it IS the received byte, so
-                            // return it instead of double-consuming the queue.
-                            // Still-queued bytes stay readable (RXNE re-armed)
-                            // for the drain-style tail; each byte emits exactly
-                            // one I2cRead.
-                            v = self.dr;
-                            sys.push_event(crate::system::VmEvent::I2cRead { channel: self.i2c_channel() });
-                            if let Some(nb) = sys.i2c_take_rx(self.i2c_channel()) {
-                                self.dr = nb as u32;
-                                self.sr1 |= 1 << 6; // RXNE
-                                self.rx_hold_queued = true;
-                            } else {
-                                self.rx_hold_queued = false;
-                            }
-                        } else {
-                            // Stale/device-held byte, late inject wins — virtual
-                            // hosts answer the I2cStart after the address-phase
-                            // preload. Single-shot: the transfer is over, this
-                            // read consumes.
-                            let byte = sys.i2c_take_rx(self.i2c_channel()).unwrap_or(v as u8);
-                            self.dr = byte as u32;
-                            v = byte as u32;
-                            self.rx_hold_queued = false;
-                            sys.push_event(crate::system::VmEvent::I2cRead { channel: self.i2c_channel() });
-                        }
-                    }
-                    self.fire_interrupts(sys);
-                    v
-                }
+            0x10 => self.read_dr(sys),
              0x14 => {
                 self.sr1_addr_flag = (self.sr1 & (1 << 1)) != 0;
                 self.stopf_armed = (self.sr1 & (1 << 4)) != 0;
                 self.sr1
             }
-            0x18 => {
-                // Reading SR2 clears ADDR flag
-                if self.sr1_addr_flag {
-                    self.sr1 &= !(1 << 1); // Clear ADDR
-                    self.sr1_addr_flag = false;
-                    // (is_master, is_read); slave setup is fully handled
-                    // in its arm below, master continues in the shared block.
-                    let addr_kind = match std::mem::replace(&mut self.state, I2cState::Idle) {
-                        I2cState::AddrSent { is_read } => {
-                            self.state = I2cState::Active { is_read };
-                            Some(is_read)
-                        }
-                        I2cState::SlaveAddr { is_read } => {
-                            // Slave addressing: MSL stays 0, BUSY set at
-                            // match; TRA follows direction. Read mode arms
-                            // TXE (firmware must load DR); write mode waits
-                            // for the first host byte (RXNE). No slave DMA.
-                            self.state = I2cState::SlaveActive { is_read };
-                            if is_read {
-                                self.sr1 |= 1 << 7; // TXE
-                                self.sr2 |= 1 << 2; // TRA=1 (transmitter)
-                            } else {
-                                self.sr2 &= !(1 << 2); // TRA=0 (receiver)
-                            }
-                            None
-                        }
-                        s => { self.state = s; None }
-                    };
-                    if let Some(is_read) = addr_kind {
-                        if is_read {
-                            self.sr1 |= 1 << 6; // RXNE
-                            self.sr2 &= !(1 << 2); // TRA=0 (receiver)
-                            // BTF arming for short host-served reads: with <=3
-                            // bytes queued the HAL N<=4 tail completes purely
-                            // through BTF (counts 4/3/2) without any DR read
-                            // ever occurring, so the reload path can't arm it.
-                            // N==1 is excluded via ACK==0 (HAL NACKs at ADDR
-                            // for a single byte, which then drains via RXNE).
-                            let ack = self.cr1 & (1 << 10) != 0;
-                            let served = self.active_device.is_some() || self.virtual_claim;
-                            if ack && served && sys.i2c_rx_len(self.i2c_channel()) <= 3 {
-                                self.sr1 |= 1 << 2; // BTF
-                            } else {
-                                self.sr1 &= !(1 << 2);
-                            }
-                            if self.cr2 & (1 << 11) != 0 {
-                                let ch = self.resolve_dma_channel(sys, false);
-                                if ch != 0 { sys.p.dma_request(sys, ch as u32); }
-                            }
-                        } else {
-                            self.sr1 |= 1 << 7; // TXE
-                            self.sr2 |= 1 << 2; // TRA=1 (transmitter)
-                            if self.cr2 & (1 << 11) != 0 {
-                                let ch = self.resolve_dma_channel(sys, true);
-                                if ch != 0 { sys.p.dma_request(sys, ch as u32); }
-                            }
-                        }
-                    }
-                    self.fire_interrupts(sys);
-                }
-                self.sr2
-            }
+            0x18 => self.read_sr2(sys),
             _ => 0,
         }
     }

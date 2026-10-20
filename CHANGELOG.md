@@ -4,6 +4,46 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] — ADC/TIM observation hardening (hook-contract work)
 
+### Peripheral reads: single-dispatch word fast path (+15.5% periph39)
+- A word-aligned 32-bit peripheral register read — the access every polling
+  firmware makes in its innermost loop — went through two virtual calls
+  (`read_sized` shim → `read`) plus the byte-lane align/mask machinery on
+  every single access.
+- `Peripherals::read` now takes a fast path for `size == 4 && addr & 3 == 0`:
+  one virtual call to the peripheral's word read, no lane handling.
+  `read` is equivalent to `read_sized(.., 4)` for **every** peripheral — the
+  default shim calls `read`, and the four that override `read_sized`
+  (fsmc, sdio, otg, usb) implement it as their word read. The
+  byte-addressable windows (USB packet memory, FSMC/NAND/PC-card banks) are
+  excluded by `is_register()` and keep the access-width path.
+- The same outlining treatment for the I2C `DR`/`SR2` read arms: they need
+  locals and call out, which forced a 64-byte stack frame on *every* I2C
+  register read, including the hot `SR1` status poll. Outlined into
+  `read_dr` / `read_sr2` (code moved verbatim) — **+2.5–3.1%** on top.
+- The same treatment for the CAN mailbox/filter arms measured neutral on
+  every workload (periph39, can_chat, can_dual) and was reverted.
+- Same-process two-module alternating A/B vs the previous sprint's build:
+  **periph39 +15.5%** (12/12 pairs), dfu +1.2%, coremark neutral, and the
+  *real* periph39 workload (firmware + ext devices) +1.4%.
+- Absolute (100M windows, CPU time, quiet box): periph39 **78.6 → 88.3 MIPS**,
+  dfu 78.3 → 81.3, coremark 105.9.
+
+### The benchmark measures a *stalled* firmware — `tests/mips.mjs --devices`
+- `tests/mips.mjs` boots the firmware with **no external devices**. A
+  firmware that expects an I2C EEPROM / SPI flash / CAN peer then stalls in
+  a status-poll loop: the periph39 sketch sits in `while (!(I2C2->SR1 &
+  TXE)) {}` forever, and the measured "periph39 MIPS" is that spin loop —
+  32.7M peripheral reads per 100M instructions, one read per three
+  instructions.
+- That makes the no-device run **peripheral-read-bound** (a good proxy for
+  polling firmware in general) while the real run (devices present) is
+  **decode-bound** (the sketch ends in a NOP burn loop). The two profiles
+  need different optimisations, and the handover's numbers were taken on the
+  degraded one.
+- `tests/mips.mjs` now takes `--devices=<config.yaml>` (the same YAML the
+  CLI reads) and registers the ext devices, so both profiles are measurable
+  with the standard harness. The harness also prints which mode it ran in.
+
 ### Dispatch: fast-tag chain removed (+10.7% on the heaviest firmware)
 - `exec16` guarded the decode table with a `fast_tag()` if-chain (up to 16
   compares, ordered by an older census). In the current binary that chain was
@@ -45,10 +85,15 @@ All notable changes to this project will be documented in this file.
 
 ### Final measured floors (2026-10-20, i5-13450HX, 100M windows, CPU time)
 - Heaviest firmware (`arduino_dfu`, USB poll loop): **median 80.21 MIPS,
-  best 80.66** over 8 runs on the shipped build (`cb979043`).
-- `arduino_periph_test` 76.8 median (best 77.4); `arduino_coremark` 78.1
+  best 80.66** over 8 runs on the previous sprint's build (`cb979043`);
+  the peripheral-read fast path is dfu-neutral (+1.2% A/B), so this floor
+  stands.
+- `arduino_periph_test` 76.8 median (best 77.4) → **88.3 median (88.8
+  best)** with the peripheral-read fast path; `arduino_coremark` 78.1
   median / 86.9 best; `arduino_hw_showcase` 106.9 median; the other demo
   firmwares 87–107. E-cores run these at ~39 (expected; ~2x slower core).
+- The **real** periph39 workload (firmware + ext devices, `--devices=`)
+  measures 92.9 median — it is decode-bound, not peripheral-bound.
 - `tests/mips.mjs` ships as the reproducible harness (CPU-time based, so a
   descheduled process does not distort the number; frequency/SMT contention
   still does, hence the back-to-back protocol).
@@ -60,8 +105,15 @@ All notable changes to this project will be documented in this file.
   changes: inlining `fetch32_raw`'s flash fast path into `run` measured
   **+8.8% on the E-core (6/6 pairs)** and **−9% on the P-core (10/10 pairs)**.
 - Decision metric: a same-process **two-module alternating A/B** — load the
-  old and the new wasm side by side, warm both, alternate 50M instruction
+  old and the new wasm side by side, warm both, alternate measurement
   windows (rotate which runs first), take the median of per-pair ratios.
+- **Window size matters more than it looks**: with 50M-instruction windows a
+  neighbour's 30-second build lands entirely inside one window and shows up
+  as a *between-run* systematic error — the same dfu comparison read 1.10 in
+  one run and 0.95 in the next, with every pair inside a run agreeing. At
+  10M windows over 12 pairs the interference averages across both sides and
+  the same comparison reads 1.012 (12/12 pairs consistent). Use
+  `AB_WINDOW=10000000 AB_PAIRS=12`.
 - Rejected with that harness: `opt-level = 2` (−20%), unaligned `u32`/`u16`
   accessors replacing the byte forms (LLVM already merges them; −2%),
   `it_n` hoisted out of the fusion guards (−3.8%), compile-time `optable`

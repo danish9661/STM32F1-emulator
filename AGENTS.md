@@ -958,7 +958,54 @@ arm-none-eabi-objdump -d tests/arduino_periph_test/build/arduino_periph_test.ino
   coremark +1% (neutral). All write semantics stay covered by 797 unit
   tests plus dfu/otg/usb/canary firmware runs.
 
-
+### 49. Peripheral-read fast path + the "stalled benchmark" discovery [this sprint]
+- **Single-dispatch word read** (`src/peripherals/mod.rs`, `Peripherals::read`):
+  a word-aligned 32-bit register read — the access every polling firmware
+  makes in its innermost loop — went through TWO virtual calls
+  (`read_sized` shim → `read`) plus the byte-lane align/mask machinery.
+  The hot lane now does one virtual call to the peripheral's word read and
+  skips the lane handling. **Equivalence argument**: `read` ≡
+  `read_sized(.., 4)` for EVERY peripheral — the default shim calls `read`,
+  and the four that override `read_sized` (fsmc, sdio, otg, usb) implement
+  it as their word read; the byte-addressable windows (USB packet memory
+  0x40006000-0x40006400, FSMC/NAND/PC-card banks 0x60000000-0xA0000000)
+  are excluded by `is_register()` and keep the access-width path. A/B:
+  **periph39 +10.9%** (8/8 pairs), dfu +0%, coremark −0.5% (neutral).
+- **I2C read arms outlined** (`src/peripherals/i2c.rs`): the `DR` (0x10) and
+  `SR2` (0x18) arms need locals and call out, which forced a 64-byte stack
+  frame on EVERY I2C register read — including the hot `SR1` status poll.
+  Outlined into `read_dr`/`read_sr2` (code moved verbatim): **+2.5–3.1%**.
+  The same treatment for the CAN mailbox/filter arms measured neutral
+  (periph39, can_chat, can_dual) → reverted.
+- **Cumulative vs the previous sprint's build**: periph39 **+15.5%**
+  (12/12 pairs, fine-grained harness), dfu +1.2%, coremark neutral, and the
+  *real* periph39 workload (firmware + ext devices) +1.4%. Absolute:
+  periph39 **78.6 → 88.3 MIPS**, dfu 78.3 → 81.3, coremark 105.9.
+- **The benchmark measured a STALLED firmware** (the big insight):
+  `tests/mips.mjs` boots with NO ext devices, so the periph39 sketch — which
+  expects an I2C2 EEPROM at 0x51 — sits in `while (!(I2C2->SR1 & TXE)) {}`
+  forever. The measured "periph39 MIPS" was that spin loop: **32.7M
+  peripheral reads per 100M instructions** (one read per three instructions,
+  100% of them to the I2C2 slot). With the devices present the sketch
+  finishes its checks and burns in a NOP loop → the real workload is
+  **decode-bound** (92.9 MIPS). Two different profiles needing two
+  different optimisations; the handover's numbers were the degraded one.
+  `tests/mips.mjs` now takes `--devices=<config.yaml>` (the CLI's YAML) so
+  both are measurable with the standard harness, and prints which mode it
+  ran in.
+- **A/B harness window size is a correctness issue, not a detail**: with
+  50M-instruction windows a neighbour's 30-second build lands inside one
+  window and shows up as a between-run systematic error (the same dfu
+  comparison read 1.10 in one run and 0.95 in the next, every pair within a
+  run agreeing). At 10M windows × 12 pairs the interference averages across
+  both sides: the same comparison reads 1.012 with 12/12 consistent pairs.
+- **Rejected this sprint**: CAN read-arm outlining (neutral everywhere).
+- **Gates**: test_all 797/797, canary 39/39, coremark 5/5, dfu 51/51,
+  mini_rtos 6/6, emulator_js 3/3, formats 14/14, esm 4/4, gdbstub 35/35,
+  chips 16/16, otg 120/120, usb_cdc 22/22, usb_serial 11/11, i2c_events
+  3/3, i2c_busy 13/13, browser demos 34/34. (`cargo test --release --lib`
+  130/131: `firmware_gallery_native` needs gitignored firmware build
+  artifacts and fails at HEAD too.)
 
 ## Next Phase — Long-term Optimizations
 1. ~~**Replace mem hooks with shared linear memory**~~ — **retired (moot)**: `uc_mem_map_ptr(mem, periph_range)` would remove the JS crossing, but peripheral access was measured at 0.001 accesses/instruction (~0.1% of runtime) — no measurable win available

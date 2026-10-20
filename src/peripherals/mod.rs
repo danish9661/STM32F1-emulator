@@ -694,6 +694,26 @@ impl Peripherals {
             && addr < 0xE000_0000
             && !(0x4200_0000..0x4400_0000).contains(&addr)
         {
+            // Fast path: a word-aligned word read of a peripheral register —
+            // the overwhelmingly common access (firmware polls status
+            // registers in tight loops, so this path is hot on every
+            // polling workload).
+            //
+            //  * `read` is equivalent to `read_sized(.., 4)` for every
+            //    peripheral: the default shim calls `read`, and the four
+            //    that override read_sized (fsmc, sdio, otg, usb) implement
+            //    it as their word read.
+            //  * Word alignment means no byte-lane shift/mask is needed, and
+            //    is_register() excludes the byte-addressable windows (USB
+            //    packet memory, FSMC/NAND/PC-card banks) that need the
+            //    access-width handling below.
+            if size == 4 && (addr & 3) == 0 {
+                if let Some(p) = self.bus.borrow().get(addr) {
+                    if Self::is_register(addr) {
+                        return p.peripheral.borrow_mut().read(sys, addr - p.start);
+                    }
+                }
+            }
             let is_reg = Self::is_register(addr);
             let (addr, byte_offset) = if is_reg {
                 Self::align_addr_4(addr)
