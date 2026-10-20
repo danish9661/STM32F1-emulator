@@ -754,6 +754,38 @@ impl Peripherals {
     }
 
     pub fn write(&self, sys: &System, addr: u32, size: u8, mut value: u32) {
+        // Hot lane, mirroring `read`: the peripheral bus proper (excluding the
+        // 0x42xxxxxx bit-band alias) skips the bit-band walk, the NVIC
+        // priority check and the STIR/ACTRL/NVIC compares — all of which are
+        // anchored at 0xE000_xxxx or the alias window. RCC's clock-gate hook
+        // and the JS write tap still apply inside this lane.
+        if addr >= 0x4000_0000
+            && addr < 0xE000_0000
+            && !(0x4200_0000..0x4400_0000).contains(&addr)
+        {
+            if crate::native::write_tap_enabled() {
+                crate::native::record_write(addr, size, value);
+            }
+            let (addr, byte_offset) = if Self::is_register(addr) {
+                Self::align_addr_4(addr)
+            } else {
+                (addr, 0)
+            };
+            if byte_offset != 0 {
+                let shift = 8 * byte_offset as u32;
+                let lane = Self::width_mask(size).checked_shl(shift).unwrap_or(0);
+                let v = self.read(sys, addr, 4);
+                value = (v & !lane) | ((value << shift) & lane);
+            }
+            // Always allow writes to RCC (0x40021000-0x40021FFF)
+            if addr >= 0x4002_1000 && addr < 0x4002_2000 {
+                self.update_rcc_enrs(addr - 0x4002_1000, value);
+            }
+            if let Some(p) = self.bus.borrow().get(addr) {
+                p.peripheral.borrow_mut().write_sized(sys, addr - p.start, size, value);
+            }
+            return;
+        }
         if let Some((addr, bit_number)) = Self::bitbanding(addr) {
             let mut v = self.read(sys, addr, 1);
             v &= !(1 << bit_number);

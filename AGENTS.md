@@ -942,6 +942,13 @@ arm-none-eabi-objdump -d tests/arduino_periph_test/build/arduino_periph_test.ino
   `#[inline(always)]`. A/B: **dfu +7.3%** (7/8 windows), periph +0.8%,
   coremark +0.3% (neutral). Harness dfu readings after both changes:
   **79.6–80.1 MIPS**.
+- **Peripheral write fast lane**: the mirror image (bit-band walk, NVIC
+  priority check, STIR/ACTRL/NVIC compares, alignment split) is skipped
+  for `0x4000_0000..0xE000_0000` outside the alias too, while keeping the
+  RCC clock-gate hook and the JS write tap. A/B: **periph +3.6%**,
+  **dfu +4.5–20%** (two rounds, 8/8 pairs positive on the loaded round),
+  coremark +1% (neutral). All write semantics stay covered by 797 unit
+  tests plus dfu/otg/usb/canary firmware runs.
 
 
 

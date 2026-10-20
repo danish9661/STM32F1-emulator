@@ -32,6 +32,17 @@ All notable changes to this project will be documented in this file.
 - Same-process A/B: **dfu +7.3%** (7/8 windows), periph +0.8%, coremark
   +0.3% (both neutral). New dfu readings in the harness: 79.6–80.1 MIPS.
 
+### Peripheral writes: same fast lane (+3.6% periph, +4.5–20% dfu)
+- `Peripherals::write` had the mirror-image prefix: bit-band walk, NVIC
+  priority check, STIR/ACTRL/NVIC compares and the alignment split before
+  every bus store. The same `0x4000_0000..0xE000_0000` lane (minus the
+  `0x42xxxxxx` alias, keeping the RCC clock-gate hook and the JS write tap)
+  now goes straight to the bus.
+- Same-process A/B: periph **+3.6%**, dfu **+4.5%** (first round) and
+  **+20%** (second round on a loaded box; 8/8 pairs positive), coremark
+  +1.0% (neutral). All peripheral-write semantics are covered by the 797
+  unit tests, dfu 51, otg 120, usb_cdc 22, usb_serial 11 and the canary.
+
 ### Measurement rule (learned the hard way this sprint)
 - P-cores on this shared box drift ±40% within minutes; rotated cross-process
   pairs cannot resolve changes below ~5%.
