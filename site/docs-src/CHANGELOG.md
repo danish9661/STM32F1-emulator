@@ -19,6 +19,19 @@ All notable changes to this project will be documented in this file.
   load in each of the 42 fusion guards on the hot path. The differential
   suites keep their fused-vs-legacy toggle natively (`fusion_off`, test-only).
 
+### Peripheral reads: fast lane for the bus window (+7.3% dfu)
+- `Peripherals::read` walked the bit-band test, four special-register
+  compares, the UID range check and the NVIC priority check before every
+  bus access. Polling firmware pays that on every status read — dfu reads
+  USB `ISTR` 1.25M times per 20M instructions.
+- Accesses in `0x4000_0000..0xE000_0000` outside the `0x42xxxxxx` bit-band
+  alias now go straight to the bus; every special register excluded from
+  that lane is anchored at `0xE000_xxxx`, `0x1FFF_F7xx` or the alias window.
+  The per-access helpers (`is_register`, `align_addr_4`, `width_mask`,
+  `bitbanding`, `nvic_priority_check`) are `#[inline(always)]`.
+- Same-process A/B: **dfu +7.3%** (7/8 windows), periph +0.8%, coremark
+  +0.3% (both neutral). New dfu readings in the harness: 79.6–80.1 MIPS.
+
 ### Measurement rule (learned the hard way this sprint)
 - P-cores on this shared box drift ±40% within minutes; rotated cross-process
   pairs cannot resolve changes below ~5%.

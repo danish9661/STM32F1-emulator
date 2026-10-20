@@ -512,6 +512,7 @@ impl Peripherals {
         );
     }
 
+    #[inline(always)]
     fn bitbanding(addr: u32) -> Option<(u32, u8)> {
         if (0x4200_0000..0x4400_0000).contains(&addr) {
             let bit_number = (addr % 32) / 4;
@@ -520,6 +521,7 @@ impl Peripherals {
         } else { None }
     }
 
+    #[inline(always)]
     fn is_register(addr: u32) -> bool {
         // USB packet memory (0x40006000-0x40006400) is byte-addressable SRAM:
         // exempt it from the word-lane shifting so PMA accesses stay exact.
@@ -527,12 +529,14 @@ impl Peripherals {
             && !(0x4000_6000..0x4000_6400).contains(&addr)
     }
 
+    #[inline(always)]
     fn align_addr_4(addr: u32) -> (u32, u8) {
         let byte_offset = (addr % 4) as u8;
         (addr - byte_offset as u32, byte_offset)
     }
 
     /// Mask of the `size` low-order bytes (size >= 4 → all 32 bits).
+    #[inline(always)]
     fn width_mask(size: u8) -> u32 {
         match size {
             1 => 0x0000_00FF,
@@ -542,6 +546,7 @@ impl Peripherals {
         }
     }
 
+    #[inline(always)]
     fn nvic_priority_check(addr: u32) -> bool {
         const NVIC_PRIO_BASE: u32 = 0xE000E300;
         addr >= NVIC_PRIO_BASE && addr < NVIC_PRIO_BASE + 0x100
@@ -680,6 +685,33 @@ impl Peripherals {
     }
 
     pub fn read(&self, sys: &System, addr: u32, size: u8) -> u32 {
+        // Hot lane: the peripheral bus proper (0x4000_0000..0xE000_0000 minus
+        // the bit-band alias window). Polling firmware (USB ISTR, UART SR,
+        // TIM SR) hits this on every status read, so it must not walk the
+        // special-register checks below — every one of them is anchored at
+        // 0xE000_xxxx, 0x1FFF_F7xx or the 0x42xxxxxx alias, all excluded here.
+        if addr >= 0x4000_0000
+            && addr < 0xE000_0000
+            && !(0x4200_0000..0x4400_0000).contains(&addr)
+        {
+            let is_reg = Self::is_register(addr);
+            let (addr, byte_offset) = if is_reg {
+                Self::align_addr_4(addr)
+            } else {
+                (addr, 0)
+            };
+            let value = match self.bus.borrow().get(addr) {
+                Some(p) => p.peripheral.borrow_mut().read_sized(sys, addr - p.start, size),
+                None => 0,
+            };
+            return if is_reg && byte_offset != 0 {
+                (value >> (8 * byte_offset as u32)) & Self::width_mask(size)
+            } else if is_reg {
+                value & Self::width_mask(size)
+            } else {
+                value
+            };
+        }
         if let Some((addr, bit_number)) = Self::bitbanding(addr) {
             return (self.read(sys, addr, 1) >> bit_number) & 1;
         }

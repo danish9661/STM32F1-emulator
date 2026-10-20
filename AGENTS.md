@@ -932,6 +932,16 @@ arm-none-eabi-objdump -d tests/arduino_periph_test/build/arduino_periph_test.ino
   gdbstub 35/35, chips 16/16, `cargo test --release --lib` 131/131,
   browser demos 34/34 (Playwright), `pkg/`↔`site/` byte-identical
   (`2232ca85…`), wasm byte-reproducible with the pinned toolchain.
+- **Peripheral read fast lane (+7.3% dfu)**: `Peripherals::read` tested the
+  bit-band alias, four special registers, the UID range and the NVIC
+  priority check before *every* bus access. dfu polls USB `ISTR` 1.25M
+  times per 20M instructions, so that prefix was pure cost. Accesses in
+  `0x4000_0000..0xE000_0000` outside `0x42xxxxxx` now go straight to the
+  bus (all excluded special registers sit at `0xE000_xxxx`, `0x1FFF_F7xx`
+  or in the alias window), and the per-access helpers are
+  `#[inline(always)]`. A/B: **dfu +7.3%** (7/8 windows), periph +0.8%,
+  coremark +0.3% (neutral). Harness dfu readings after both changes:
+  **79.6–80.1 MIPS**.
 
 
 
