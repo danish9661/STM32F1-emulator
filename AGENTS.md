@@ -45,14 +45,17 @@ Full-system emulation of an STM32F103C8 (Bluepill) microcontroller running real 
 
 ## Current Status (all work below is committed; see git log)
 
-> Last updated: 2026-09-15. The emulator is **feature-complete and stable**:
-> 764 unit tests, 39/39 firmware checks, ~90M IPS headless (~55–80 in Chromium, higher on boost; shared-box noise ±30%). Recent work:
+> Last updated: 2026-10-20. The emulator is **feature-complete and stable**:
+> 797 unit tests, 39/39 firmware checks. Floors on a shared i5-13450HX
+> (100M windows, CPU time): heaviest firmware (`dfu`) **80.2 MIPS median
+> (80.7 best)**, demo firmwares 87–108, `periph39` ~77, CoreMark ~78–87.
+> Recent work:
 > `--help`/`--verbose` CLI + better errors, comprehensive About page, **removed all
 > `panic!` from user-input paths** (bad pin names / empty bus ranges now degrade
 > gracefully instead of aborting the WASM module), and an audit document
 > (`docs/AUDIT.md`) covering memory, security, overhead and performance.
 ### Test suite: `node tests/test_all.mjs`
-**764/764 unit tests PASS** (GPIO incl. electrical model + pin events, USART, ADC incl. RC sample-and-hold / DAC loopback / external triggers / AWD IRQ, RCC incl. clock decode, SysTick, TIM, IWDG, WWDG EWI, NVIC, CRC, SPI, I2C incl. slave/10-bit/PEC, RTC incl. second/overflow + flags, PWR incl. PVD, FLASH, CAN, DMA, AFIO, EXTI, BKP incl. tamper, DAC, TIM6, RTC Alarm, UART RX, FSMC, SDIO incl. MMC, USB FS + OTG_FS, ITM, SWD/JTAG debug, deep-sleep gating, fault escalation, HD/CL superset).
+**797/797 unit tests PASS** (GPIO incl. electrical model + pin events, USART, ADC incl. RC sample-and-hold / DAC loopback / external triggers / AWD IRQ, RCC incl. clock decode, SysTick, TIM, IWDG, WWDG EWI, NVIC, CRC, SPI, I2C incl. slave/10-bit/PEC, RTC incl. second/overflow + flags, PWR incl. PVD, FLASH, CAN, DMA, AFIO, EXTI, BKP incl. tamper, DAC, TIM6, RTC Alarm, UART RX, FSMC, SDIO incl. MMC, USB FS + OTG_FS, ITM, SWD/JTAG debug, deep-sleep gating, fault escalation, HD/CL superset).
 
 ### Firmware test — `tests/arduino_periph_test/` (24-peripheral Arduino sketch, 39 checks)
 ```
@@ -149,7 +152,8 @@ node tests/canary.mjs                # regression canary: 39/39 firmware checks,
 node tests/test_emulator_js.mjs      # browser run-loop path: 200M, 39/39 (~10s)
 node tests/test_firmware_formats.mjs # hex/map/elf cross-format consistency
 node tests/test_esm.mjs              # ESM glue + native backend API smoke
-node tests/bench.mjs                 # benchmarks
+node tests/bench.mjs                 # peripheral micro-benchmarks
+node tests/mips.mjs site/arduino_dfu.elf --chip=maple_mini   # MIPS (CPU time, not wall)
 node pkg/cli.mjs tests/arduino_periph_test/build/arduino_periph_test.ino.elf   # run firmware
 echo -n "AB" | node pkg/cli.mjs --config=tests/arduino_periph_test/config.yaml --max=200000000
 # rebuild firmware (Linux, arduino-cli installed locally):
@@ -912,6 +916,10 @@ arm-none-eabi-objdump -d tests/arduino_periph_test/build/arduino_periph_test.ino
 - **Measured (same-process two-module alternating A/B, 50M windows):
   dfu +10.7% (8/8 pairs), coremark +3.6%, periph +1.7%.** Absolute on the
   quiet window: dfu best **80.7 MIPS**, median ~78; coremark ~89; periph ~76.
+- **Final floors on the shipped build** (100M windows, CPU time, 8 runs):
+  **dfu median 80.21 MIPS / best 80.66** — the 80 floor is met on the
+  heaviest firmware; periph 76.8, coremark 78.1 (86.9 best), showcase 106.9,
+  other demos 87–107.
 - **The harness is the sprint's other deliverable** (`/tmp/opencode/ab_two2.mjs`):
   load old and new wasm side by side in ONE process, warm both, alternate
   50M windows rotating the order, median of per-pair ratios. It resolves

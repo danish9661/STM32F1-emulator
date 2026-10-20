@@ -43,6 +43,16 @@ All notable changes to this project will be documented in this file.
   +1.0% (neutral). All peripheral-write semantics are covered by the 797
   unit tests, dfu 51, otg 120, usb_cdc 22, usb_serial 11 and the canary.
 
+### Final measured floors (2026-10-20, i5-13450HX, 100M windows, CPU time)
+- Heaviest firmware (`arduino_dfu`, USB poll loop): **median 80.21 MIPS,
+  best 80.66** over 8 runs on the shipped build (`cb979043`).
+- `arduino_periph_test` 76.8 median (best 77.4); `arduino_coremark` 78.1
+  median / 86.9 best; `arduino_hw_showcase` 106.9 median; the other demo
+  firmwares 87–107. E-cores run these at ~39 (expected; ~2x slower core).
+- `tests/mips.mjs` ships as the reproducible harness (CPU-time based, so a
+  descheduled process does not distort the number; frequency/SMT contention
+  still does, hence the back-to-back protocol).
+
 ### Measurement rule (learned the hard way this sprint)
 - P-cores on this shared box drift ±40% within minutes; rotated cross-process
   pairs cannot resolve changes below ~5%.
