@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] — ADC/TIM observation hardening (hook-contract work)
 
+### Evaluated and reverted — decoded block cache
+- A 512-slot decoded block cache for straight-line flash code (per-halfword
+  kind/op/o2 entries, fusion-aware replay, one PC compare per hit) measured
+  **+18% on dfu in an in-binary A/B** — and was still a net loss. A
+  cross-process protocol (one process per build, rotated order, 100M
+  instruction windows, cpu-time) showed the shipped binary ran the heaviest
+  firmware at **~20% below the pre-cache build**, and that the cache's mere
+  presence in the module cost ~18% even with the feature disabled: the
+  replay loop and its decoder enlarge the hot module enough to perturb
+  code layout, while the cache itself earned only ~4-13%.
+- Root causes found on the way (both worth keeping in mind): a non-inlined
+  hot gate read per instruction (`block_cache_safe`) and an `exec16`
+  wrapper that added a second call per guest instruction. Fixing both
+  restored the plain path, proving the remaining cost was the code's
+  presence, not its logic.
+- Reverted in full. The pre-cache build is byte-reproducible from this tree
+  (`pkg/stm32_bluepill_wasm_bg.wasm` = `07e3d3d6…`). Current floors on a
+  quiet window, 100M windows, best of four: **dfu 73.9 / periph 74.1 /
+  coremark 83.1 MIPS**.
+- Measurement discipline: an in-binary A/B cannot detect a regression that
+  affects both of its arms. Structural changes must be validated with the
+  cross-process alternating protocol before shipping.
+
 ### Added
 - Pin-change events carry an instruction-count stamp: `gpio_take_pin_events()`
   now drains `[port, pin, level, tcount]` quads (`tcount` = INSTRUCTION_COUNT

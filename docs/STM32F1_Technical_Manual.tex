@@ -1,0 +1,1332 @@
+% STM32F1 Emulator — Technical Reference Manual
+% Development Documentation | stm32f1-emu@3.2.0
+% Build: pdflatex STM32F1_Technical_Manual.tex (twice for TOC)
+% Companion: docs/STM32F1_Guide.md (same 15-part structure, website Guide entry)
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=2.4cm]{geometry}
+\usepackage{hyperref}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{listings}
+\usepackage{listingsutf8}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\usepackage{enumitem}
+
+\hypersetup{colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black,
+  pdftitle={STM32F1 Emulator: Technical Reference Manual},
+  pdfauthor={danish9661}}
+\pagestyle{fancy}
+\fancyhead[L]{STM32F1 Emulator --- Technical Reference Manual}
+\fancyhead[R]{v3.2.0}
+\fancyfoot[C]{\thepage}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{gray!8},
+  frame=single,
+  breaklines=true,
+  breakatwhitespace=true,
+  showstringspaces=false,
+  tabsize=2,
+  captionpos=b,
+  inputencoding=utf8,
+  extendedchars=true,
+  literate={—}{---}1 {–}{--}1 {…}{...}1 {→}{->}1 {∈}{in}1 {−}{-}1 {×}{x}1
+           {≤}{<=}1 {≥}{>=}1 {≈}{~=}1 {μ}{u}1 {§}{S}1 {±}{+-}1
+           {─}{-}1 {├}{+}1 {│}{|}1 {└}{+}1
+}
+\lstdefinestyle{js}{language=C}
+\lstdefinestyle{sh}{language=bash}
+\lstdefinestyle{c}{language=C}
+
+\title{\Huge STM32F1 Emulator\\[4pt]
+\Large Technical Reference Manual\\[6pt]
+\large Development Documentation}
+\author{Full-system STM32F1 emulation in one WASM module\\[2pt]
+\texttt{stm32f1-emu@3.2.0} \quad\textbullet\quad ESM \quad\textbullet\quad Node $\geq$ 18\\[6pt]
+\large Source code: \url{https://github.com/danish9661/STM32F1-emulator}\\[2pt]
+\large Live demo: \url{https://danish9661.github.io/STM32F1-emulator/}}
+\date{September 2026}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Metric & Value \\
+\midrule
+Package & \texttt{stm32f1-emu@3.2.0}, ESM, Node $\geq$ 18 \\
+CPU & Native Rust ARM Cortex-M3 Thumb-2 + \texttt{FlatMemory} \\
+Peripherals & 30+ Rust models, builtin F103 map + SVD maps \\
+Test suite & \texttt{tests/test\_all.mjs} \textbf{772 asserts}, canary 39/39 \\
+Demo firmware & $\sim$30 Arduino sketches + 2 bare-metal OTG programs \\
+Performance & \textbf{$\sim$70M IPS} headless (200M in $\sim$2.8\,s, MPU on) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\vspace{1em}
+\noindent\textbf{Audience:} firmware developers verifying code without hardware;
+web developers embedding an MCU in a page; students learning Cortex-M;
+integrators wiring the emulator into other tools. \\
+\textbf{Companion:} \texttt{docs/STM32F1\_Guide.md} (same 15-part structure,
+website Guide entry, Markdown). This \texttt{.tex} is the print source;
+build with \texttt{pdflatex} (twice for the TOC).
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Part 1: Architecture Overview and Design Philosophy}
+%=====================================================================
+
+\subsection{Project summary}
+
+\texttt{stm32f1-emu} executes real firmware --- ELF, Intel HEX, or raw binaries
+produced by Arduino/STM32duino, STM32Cube, libopencm3, xpack-gcc, and other
+toolchains --- \textbf{without modification}:
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Native Rust CPU} (\texttt{src/cpu/}): ARM Cortex-M3 Thumb-2
+interpreter + guest RAM (\texttt{FlatMemory}). Zero JS crossings per instruction.
+\item \textbf{Rust peripherals}: GPIO, USART, SPI, I2C, TIM, ADC, DAC, DMA, CAN,
+RTC, CRC, NVIC, EXTI, FLASH, PWR, BKP, IWDG, WWDG, FSMC, SDIO, USB FS,
+USB OTG\_FS (F105), DWT/ITM, SWD/JTAG debug slice. Two maps agree on real
+F103 addresses: a builtin hardcoded table plus \texttt{from\_svd()} (ships
+\texttt{svd/STM32F103.svd} + \texttt{svd/STM32F105xx.svd}; SVDs missing core
+blocks get NVIC/SysTick/SCB auto-registered at fixed \texttt{0xE000Exxx}).
+\item \textbf{JS orchestration} (\texttt{pkg/emulator.js}, \texttt{pkg/cli.mjs},
+\texttt{site/worker.js}, \texttt{site/index.html}): per batch
+(\texttt{DEFAULT\_MAX\_BATCH} 20000): \texttt{rustcpu\_dma\_pump()} $\to$
+\texttt{rustcpu\_run(batch)} (exact count back) $\to$ \texttt{step\_batch(count)}
+(peripheral tick, once per batch, instruction-delta) $\to$
+\texttt{rustcpu\_dma\_pump()} $\to$ \texttt{rustcpu\_dispatch()} ($\leq$64 IRQs
+via \texttt{intr\_next}).
+\end{enumerate}
+
+\subsection{Design goals}
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Boot real firmware unmodified.} Any ELF/HEX/BIN for the F1 family
+should load and execute without patching (one documented \texttt{hi2c->Mode}
+RAM patch remains, see \S\ref{sec:divergence}).
+\item \textbf{Register-level peripheral fidelity.} Every modeled peripheral
+reproduces the documented RM0008 register layout; firmware that polls status
+bits, masks interrupts, or programs DMA gets correct values.
+\item \textbf{One WASM module, zero hot-path crossings.} CPU + peripherals live
+in Rust; JS drives batches only. DMA pumps and IRQ dispatch run fully in Rust.
+\item \textbf{Interactive debugging.} GDB RSP stub, SWD/JTAG slice, symbol
+resolution, fault snapshots.
+\item \textbf{Board coverage without SVD sprawl.} Register-identical clones
+(GD32) are a chip table (sizes + IDCODE), not new maps; only genuinely
+different silicon (F105: CAN2 + OTG\_FS) needs SVD.
+\item \textbf{Embeddable API.} rp2040js/Wokwi-style wrapper (\texttt{STM32F1}),
+raw bridge (\texttt{createEmulator}), WebSocket bridge, custom JS peripherals.
+\end{enumerate}
+
+\subsection{System characteristics}
+
+\begin{center}
+\begin{longtable}{ll}
+\toprule
+Feature & Details \\
+\midrule
+\endhead
+Language & Rust (wasm-bindgen) + JS (ESM, no bundler needed) \\
+Build & \texttt{wasm-pack build --target web} (pinned binaryen 132) \\
+Hosts & Node $\geq$ 18, any modern browser (Worker + rAF paths) \\
+CPU & Cortex-M3 Thumb-2: IT, ThumbExpandImm, bitfield, UDIV/SDIV, \\
+    & LDREX/STREX, TBB/TBH, MPU, MSP/PSP banks \\
+Memory & 64K--256K flash + 20K--64K SRAM per chip; FSMC; bitband; MPU \\
+Peripherals & 30+ modules (see \S\ref{sec:periph-table}) \\
+Firmware & ELF32 ARM, Intel HEX, raw binary @ \texttt{0x08000000} \\
+Debugging & GDB RSP, SWD/JTAG slice, \texttt{takeFault()}, map symbols \\
+Clock model & Instruction-budget: 1 instr = 1 cycle \\
+Performance & $\sim$70M IPS headless; browser loop frame-budgeted (80\,ms) \\
+Storage & SPI flash, I2C EEPROM, FSMC NOR, SDHC images \\
+Virtual devices & Transaction events + host injection \\
+Output model & Firmware UART on \texttt{getUartOutput()}; diagnostics on console \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\subsection{Execution modes}
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Headless CLI} (\texttt{pkg/cli.mjs}): firmware + YAML config, run
+to an instruction cap, print UART + \texttt{SUMMARY}. The CI/canary path.
+\item \textbf{Library loop} (\texttt{createEmulator().run()/step()}): adaptive
+20K (IRQ/DMA pending, $\sim$1.1\,ms latency) / 50K idle batches, or fixed
+\texttt{batch\_size}.
+\item \textbf{Browser worker} (\texttt{site/worker.js}): emulation off the main
+thread at $\sim$60\,fps, frame-budgeted stepping.
+\item \textbf{GDB-driven} (\texttt{pkg/gdbstub.mjs}): the core steps under
+debugger control (chunked batches between RSP polls).
+\end{enumerate}
+
+\subsection{Boot sequences}
+
+\begin{lstlisting}[style=sh]
+parse ELF (segments+symbols) / HEX (base+data) / BIN (@0x08000000)
+reset_ext_devices() -> register ext_devices (flash/EEPROM/OLED/LCD/...)
+init() [builtin F103] or init_svd(xml) [F105/any F1 SVD]
+set_dbg_idcode(chip) -> rustcpu_init(SP, PC, flash, ram) -> rustcpu_load(regions)
+run/step loop: DMA pump -> run batch -> step_batch tick -> DMA pump -> dispatch IRQs
+\end{lstlisting}
+
+Vector SP/PC are validated (\texttt{SP}$\neq$0, \texttt{PC} Thumb bit set);
+ELF \texttt{.data} LMA$\to$VMA copies are honored. \texttt{reset()} =
+\texttt{board\_nrst()} (model) + \texttt{bootCpu()} (CPU/RAM reload);
+\texttt{board\_nrst()} is deliberately a \emph{half} reset (never rebuilds the
+map --- an F105 board must not silently become F103). BOOT0 high at reset
+claims the AN3155 USART1 bootloader path instead of main flash.
+
+%=====================================================================
+\section{Part 2: Building and Running}
+%=====================================================================
+
+\subsection{Prerequisites}
+
+\textbf{Runtime:} Node.js $\geq$ 18 (ESM); any modern browser. \textbf{Build
+(only to rebuild the WASM):} \texttt{rustc 1.97.1}, \texttt{wasm-pack 0.14.0},
+binaryen \texttt{version\_132} at
+\texttt{\textasciitilde/.local/binaryen/binaryen-version\_132/bin/}
+(persistent --- never \texttt{/tmp}, the box wipes it and wasm-pack silently
+falls back to a stale wasm-opt). \textbf{Optional:} \texttt{arduino-cli} +
+STM32duino 2.12.0 (firmware rebuilds), xpack-gcc 14.2.1 (bare-metal OTG),
+arm-none-eabi-gdb 15 (live GDB), Playwright Chromium (browser tests).
+
+\subsection{Install and build}
+
+\begin{lstlisting}[style=sh]
+npm install stm32f1-emu
+# Rebuild Rust -> WASM (exact flags matter for the CI byte-exact guard)
+PATH=~/.local/binaryen/binaryen-version_132/bin:$PATH \
+RUSTFLAGS="--remap-path-prefix=$HOME=/build" \
+wasm-pack build --target web --out-dir pkg
+cp pkg/stm32_bluepill_wasm_bg.wasm pkg/stm32_bluepill_wasm.js site/
+cp pkg/emulator.js site/emulator.js   # + stm32f1.js / .d.ts when changed
+node site/sync-docs.mjs               # after any docs/*.md edit
+\end{lstlisting}
+
+\subsection{Running tests}
+
+\begin{lstlisting}[style=sh]
+node tests/test_all.mjs   # 772 unit asserts (peripherals in isolation)
+node tests/canary.mjs     # 39/39 firmware checks (~25 s at 100M)
+echo -n "AB" | node pkg/cli.mjs \
+  --config=tests/arduino_periph_test/config.yaml --max=200000000  # 200M ~3 s
+node tests/test_emulator_js.mjs  # browser-loop path
+cargo test --release --lib cpu::census && python3 tests/census_16.py \
+  && python3 tests/census_32.py
+python3 tests/fuzz_diff.py --cases 200 --seed 1  # diff fuzz vs Unicorn
+\end{lstlisting}
+
+\subsection{Running firmware}
+
+\begin{lstlisting}[style=sh]
+# Headless: ELF/HEX/BIN, instruction cap, UART on stdout
+node pkg/cli.mjs firmware.elf --max=200000000
+echo -n "AB" | node pkg/cli.mjs \
+  --config=tests/arduino_periph_test/config.yaml --max=200000000
+# Browser demo
+python3 -m http.server -d site 8765   # open /index.html, pick a preset, Run
+\end{lstlisting}
+
+\begin{lstlisting}[style=js]
+// Library (Node or browser)
+import { STM32F1 } from 'stm32f1-emu';
+const mcu = await STM32F1.fromELF(firmwareBytes);
+mcu.usart1.onData = (b) => process.stdout.write(String.fromCharCode(b));
+await mcu.execute(5_000_000);
+\end{lstlisting}
+
+\subsection{GDB debugging}
+
+\begin{lstlisting}[style=js]
+import { serveGdb } from 'stm32f1-emu/gdb';
+const srv = await serveGdb({ firmware, port: 1234, chip: 'gd32f103c8' });
+\end{lstlisting}
+
+\begin{lstlisting}[style=sh]
+arm-none-eabi-gdb firmware.elf -ex 'target remote :3333'
+# break loop / continue / info registers / x/8xw $sp / stepi
+# watch *(char*)0x20000100
+\end{lstlisting}
+
+\subsection{WebSocket bridge}
+
+\begin{lstlisting}[style=sh]
+npm install ws
+node pkg/ws-server.mjs site/arduino_periph_test.elf --port=8080
+# open http://localhost:8080/ws-viewer.html
+\end{lstlisting}
+
+\subsection{Custom JS peripherals}
+
+\begin{lstlisting}[style=js]
+// Browser / library: shadow any window (last registration wins)
+emu.addJsPeripheral(0x40007C00, 0x100,
+  (addr, size) => addr === 0x40007C00 ? 0xC0FFEE : 0,
+  (addr, value, size) => { /* ... */ });
+\end{lstlisting}
+
+\begin{lstlisting}[style=sh]
+# CLI plugin module (default export [{base,size,read,write}]):
+node pkg/cli.mjs firmware.elf --periph-plugin=./my_periph.mjs
+\end{lstlisting}
+
+%=====================================================================
+\section{Part 3: Command-Line Reference}
+%=====================================================================
+
+\subsection{Usage syntax}
+
+\begin{lstlisting}[style=sh]
+stm32f1-emu <firmware> [max_instructions] [options]
+stm32f1-emu --config=<path.yaml> [max_instructions] [options]
+\end{lstlisting}
+
+Firmware formats: \texttt{.elf} (segments + symbols auto-resolved),
+\texttt{.hex} (Intel HEX), \texttt{.bin} (raw @ \texttt{0x08000000}).
+
+\subsection{Options}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Flag & Default & Description \\
+\midrule
+\endhead
+\texttt{--config} & --- & YAML config (repeatable, merged) \\
+\texttt{--max} & \texttt{1000000} & Max instructions (\texttt{MAX\_INST}) \\
+\texttt{--map} & --- & GNU ld map for PC $\to$ symbol \\
+\texttt{--uart} & \texttt{0x40013800} & UART base for stdin RX \\
+\texttt{--regs} & off & Dump registers every batch \\
+\texttt{--verbose} & off & Peripheral traces (very noisy) \\
+\texttt{--periph-plugin} & --- & JS peripheral plugin module \\
+\texttt{-h/--help} & --- & Usage text \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\subsection{Config file}
+
+\begin{lstlisting}
+cpu: { vector_table: 0x08000000, svd: "../../svd/STM32F103.svd" }
+regions:
+  - { start: 0x08000000, size: 0x20000, load: "build/fw.ino.elf" }
+  - { start: 0x20000000, size: 0x5000 }
+devices:
+  i2c_eeprom:  [{ peripheral: "I2C1", addr: "0x50", file: "build/eeprom.bin" }]
+  i2c_oled:    [{ peripheral: "I2C1", addr: "0x3C", width: 128, height: 64 }]
+  spi_flash:   [{ peripheral: "SPI1", jedec_id: "0xEF4016",
+                  file: "build/spi_flash.bin", cs: "PA4" }]
+  lcd:         [{ peripheral: "SPI1", cs: "PA1" }]
+  touchscreen: [{ peripheral: "SPI1", touch_detected_pin: "PA3", cs: "PA2" }]
+  sd_card:     [{ peripheral: "SDIO", file: "sd.img" }]
+\end{lstlisting}
+
+Devices register \textbf{before} \texttt{init()}. The stdin loop gates
+\texttt{uart\_rx\_byte} on \texttt{uart\_rx\_pending==0} and DMA-busy, so the
+DMA-RX byte \texttt{A} is never eaten by the UART-RX test. Faults use
+\texttt{raise\_fault(3)} + \texttt{PC+2} when symbols exist; the
+\texttt{canRxArmed} CAN inject is ELF-symbol resolved (never hardcoded).
+
+\subsection{GDB server options}
+
+\texttt{serveGdb(\{firmware?, chip?, flash\_size?, ram\_size?, vector\_table?,
+ext\_devices?, port?=1234, chunk?=20000\})} $\to$ \texttt{\{port,emu,close\}}.
+RSP over TCP: \texttt{? g G p P m M Z0/z0 Z2/Z3/Z4 c s vCont Hc/Hz}, 17-register
+\texttt{g} (r0--r12, sp, lr, pc, xpsr), halfword-masked BKPT, hex lengths,
+\texttt{T05watch:/rwatch:/awatch:} stops.
+
+\subsection{WebSocket server options}
+
+\texttt{node pkg/ws-server.mjs <firmware.elf> [--port=8080] [--max=N]}: serves
+\texttt{site/} over HTTP, streams emulator frames over WS. Inbound JSON:
+\texttt{uart\_rx \{addr?,byte\}}, \texttt{gpio\_set \{port,pin,high\}},
+\texttt{can\_inject}, \texttt{board\_reset}, \texttt{board\_boot0 \{high\}}.
+Outbound \texttt{hello} + \texttt{\{e,p,fps,t\}} frames. Idle with no clients.
+
+%=====================================================================
+\section{Part 4: Memory Maps}
+%=====================================================================
+
+\subsection{Flash / SRAM per chip}
+
+\begin{center}
+\begin{longtable}{lllll}
+\toprule
+Chip & Flash & RAM & IDCODE & Notes \\
+\midrule
+\endhead
+\texttt{stm32f103c8} & 64K & 20K & \texttt{0x10016410} & Reference Blue Pill \\
+\texttt{stm32f103cb} / \texttt{maple\_mini} & 128K & 20K &
+\texttt{0x10016410} & Maple: D33=PB1, BUT=PB8, DFU \\
+\texttt{nucleo\_f103rb} & 128K & 20K & \texttt{0x10016410} &
+D13=PA5, B1=PC13, Serial=USART2 \\
+\texttt{stm32f103rc} & 256K & 48K & \texttt{0x10016410} &
+HD: DAC/FSMC/ADC3/UART4-5/SPI3/TIM5 \\
+\texttt{gd32f103c8/cb/rb} & 64K/128K & 20K & \texttt{0x2BA01477} & Clone contract \\
+F105 (\texttt{\{name,svd\}}) & 256K & 64K & \texttt{0x10016418} &
+CAN2 + OTG\_FS; core auto-registered \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Vector table default \texttt{0x08000000} (Maple DFU-offset boot uses
+\texttt{0x08005000}). SRAM base \texttt{0x20000000}. Flash is
+guest-executable/read-only (guest stores drop; \texttt{load()} bypasses);
+unmapped reads return 0 + a \texttt{bad}-address latch.
+
+\subsection{System regions}
+
+\begin{center}
+\begin{longtable}{ll}
+\toprule
+Range & Use \\
+\midrule
+\endhead
+\texttt{0x08000000+} & Flash (per-chip size) \\
+\texttt{0x20000000+} & SRAM (per-chip size) \\
+\texttt{0x1FFFF7E8} & 96-bit UID (constant, writes ignored) \\
+\texttt{0x40000000--0xB0000000} & Peripherals (in-Rust bus) \\
+\texttt{0xE0000000--0xE1000000} & System (NVIC/SysTick/SCB/DWT/ITM/debug) \\
+\texttt{0x42000000--0x44000000} & Bitband alias to \texttt{0x40000000} \\
+\texttt{0x60000000--0xA0001000} & FSMC external memory (7 banks) \\
+\texttt{0x40006000--0x40006400} & USB PMA (byte-exact window) \\
+\texttt{0x50000000--0x50005000} & USB OTG\_FS (F105; FIFOs at +EP*0x1000) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\subsection{Peripheral base addresses}
+\label{sec:periph-table}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Base & Peripheral & Notes \\
+\midrule
+\endhead
+\texttt{0x40000000} & TIM2 & General-purpose 16-bit \\
+\texttt{0x40000400} & TIM3 & + PWM/DMA-burst demo \\
+\texttt{0x40000800} & TIM4 & 1\,ms RTOS tick \\
+\texttt{0x40000C00} & TIM5 & HD/CL superset \\
+\texttt{0x40001000/1400} & TIM6/TIM7 & Basic timers \\
+\texttt{0x40002800} & RTC & Counter/alarm, runs in STOP \\
+\texttt{0x40002C00} & WWDG & Window watchdog, EWI $\to$ IRQ0 \\
+\texttt{0x40003000} & IWDG & Independent watchdog, runs in STOP \\
+\texttt{0x40003800/3C00} & SPI2/SPI3 & SPI3 = HD superset \\
+\texttt{0x40004400} & USART2 & Nucleo/RC native \texttt{Serial} \\
+\texttt{0x40004800} & USART3 & \\
+\texttt{0x40004C00/5000} & UART4/UART5 & HD/CL superset \\
+\texttt{0x40005400/5800} & I2C1/I2C2 & Master + slave/10-bit/PEC/ALERT \\
+\texttt{0x40005C00} & USB FS & Device, PMA to \texttt{0x40006400} \\
+\texttt{0x40006400/6800} & CAN1/CAN2 & Shared banks \\
+\texttt{0x40006C00} & BKP & Backup regs + tamper $\to$ IRQ2 \\
+\texttt{0x40007000} & PWR & PVD $\to$ EXTI16, PDDS/STOP/STANDBY \\
+\texttt{0x40007400} & DAC & CH1$\to$PA4/CH2$\to$PA5 + ADC loopback \\
+\texttt{0x40010000} & AFIO & Remap/EXTI-select/SWJ\_CFG \\
+\texttt{0x40010400} & EXTI & 20 lines, SWIER \\
+\texttt{0x40010800--11400} & GPIOA--D & + \texttt{0x40011800} GPIOE (HD) \\
+\texttt{0x40012400/2800} & ADC1/ADC2 & + \texttt{0x40013C00} ADC3 (HD) \\
+\texttt{0x40012C00} & TIM1 & Advanced (BDTR/MOE/break) \\
+\texttt{0x40013000} & SPI1 & Flash/LCD/touch/WS2812 host \\
+\texttt{0x40013800} & USART1 & Default \texttt{uart\_addr} \\
+\texttt{0x40018000} & SDIO & SDHC/MMC host, IRQ49, DMA2 CH4 \\
+\texttt{0x40020000} & DMA1 & 7 channels (streams 0--6) \\
+\texttt{0x40020400} & DMA2 & 5 channels (streams 7--11) \\
+\texttt{0x40021000} & RCC & Enables/resets + clock query \\
+\texttt{0x40022000} & FLASH & Unlock/program/erase/OBR/WRP \\
+\texttt{0x40023000} & CRC & CRC-32 \\
+\texttt{0x60000000}... & FSMC & 7 banks; regs at \texttt{0xA0000000+} \\
+\texttt{0xE0000000} & ITM & Stimulus port 0 $\to$ \texttt{ItmByte} \\
+\texttt{0xE0001000} & DWT & CYCCNT (wait-state aware) \\
+\texttt{0xE000E100}... & NVIC & 97 IRQs, fairness \\
+\texttt{0xE000E010}... & SysTick & Debt model (irq $-1$) \\
+\texttt{0xE000ED00}... & SCB & CPUID/VTOR/SHPR/CFSR/HFSR + MPU \\
+\texttt{0xE000E008} & ACTRL & RW store (mask \texttt{0x7}) \\
+\texttt{0xE000EF00} & STIR & WO: pends any IRQ \\
+\texttt{0xE0042000} & DBGMCU & RO per-chip IDCODE \\
+\texttt{0xE000EF90}... & MPU & 8 regions, AP/XN \\
+\texttt{0xE000EDF0}... & Debug & DHCSR/DCRSR/DEMCR + DP/AP/JTAG \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+%=====================================================================
+\section{Part 5: CPU Core}
+%=====================================================================
+
+Native Rust Cortex-M3 (\texttt{src/cpu/}): \texttt{Cpu} + \texttt{Regs}
+(r0--r15, xPSR, PRIMASK, CONTROL, banked MSP/PSP) + \texttt{FlatMemory} +
+\texttt{thumb.rs} decoder/executor ($\sim$2.5K lines, every encoding
+GAS/objdump/Capstone/Unicorn-oracle verified; unknown $\to$ loud
+\texttt{CpuFault\{pc,op1,op2,len\}}, never silent).
+
+% --- generated from docs/STM32F1_Guide.md ## 5.1--5.4
+
+\subsection{5.1 Instruction set}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Category & Instructions & Details \\
+\midrule
+\endhead
+Data processing & \texttt{ADD ADC SUB SBC RSB MOV MVN MUL MLA MLS} & ADCS/SBCS set NZCV; \texttt{RSBS} = negate; MUL sets NZ \\
+Comparison & \texttt{CMP CMN TST TEQ} & Flags only; TST-as-SUB mis-decode fixed (EXTI0 \texttt{tst/beq}) \\
+Logical & \texttt{AND ORR ORN EOR BIC} & S-form writes C = shifter-carry (\texttt{nzc}) \\
+Shift/rotate & \texttt{LSL LSR ASR ROR RRX} & Imm \texttt{\#0} = 32/RRX; \textbf{register Rs==0 = no shift} (bypass --- zeroed GPIO init before) \\
+Move wide & \texttt{MOVW MOVT ADDW SUBW} & \texttt{i}-bit; ADDW/SUBW plain 12-bit, no flags; Rd==PC faults \\
+Bitfield & \texttt{SBFX UBFX BFI BFC} & \texttt{lsb+w>32} UNPREDICTABLE faults; \texttt{msb<lsb} faults; \texttt{sh=imm3:imm2} (not \texttt{o2[14:10]}) \\
+Saturate & \texttt{SSAT USAT} (+16 duals) & \texttt{sat} direct vs N-1; reserved \texttt{o2[5]} + ASR-\#0 fault; Q sticky; ASR form was SUB-garbage \\
+Divide/multiply & \texttt{SDIV UDIV SMULL UMULL SMLAL UMLAL} & Div0 $\to$ 0 (M3 \texttt{DIV\_0\_TRP=0}); UMLAL fixed CoreMark \texttt{\_\_muldf3}; long needs \texttt{o2[7:4]==0} \\
+Branches & \texttt{B Bcc BL BLX CBZ} & B.W \texttt{NOT(J\^{}S)} J1=\texttt{o2[13]}/J2=\texttt{o2[11]}; \textbf{Bcc.W direct} J1=\texttt{o2[11]}/J2=\texttt{o2[13]} no S inversion \\
+Table branch & \texttt{TBB TBH} & \textbf{Value-indexed} (not index), unmasked \texttt{pc+4} base \\
+Loads/stores & \texttt{LDR STR LDRB/STRB LDRH/STRH LDRSB/LDRSH} + \texttt{.W} wide + reg-shifted & T2-imm12/T3-literal (always negative)/T3-reg/PUW-imm8; PLD/PLI vs genuine PC loads \\
+Multiple & \texttt{LDMIA STMIA LDMDB STMDB} (+IB/DA) & Keyed off P+U (old P-only swap fixed IB/DB/DA); DB start \texttt{Rn-4n}; WB = START for \texttt{!U}; Rn-in-list+WB faults \\
+Double & \texttt{STRD LDRD} (incl. post-indexed) & LDRD-into-PC interworks; STRD WB-into-PC stands \\
+Exclusive & \texttt{LDREX STREX LDREXB/H STREXB/H CLREX} & Exact-address reservations; single-core always-succeed; STREX always clears \\
+Stack & \texttt{PUSH POP} & PC $\to$ \texttt{branch} (interwork) \\
+System & \texttt{SVC BKPT UDF MRS MSR CPS DMB/DSB/ISB DBG NOP WFI/WFE} & SVC $\to$ driver step-past + take --5; BKPT/UDF/SETEND fault; MRS/MSR full SYSm (APSR/XPSR/IPSR/MSP/PSP/PRIMASK/CONTROL) \\
+Misc & \texttt{SXTH SXTB UXTH UXTB REV REV16 REVSH ADR RBIT CLZ} & M3 has RBIT/CLZ \\
+IT blocks & \texttt{IT+1--4 payload} & \texttt{it\_ok} consume; skipped still \texttt{adv}; 16-bit DP \texttt{it\_suppress} (except CMP/CMN/TST); single + multi-slot \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Dispatch: 256-entry table by \texttt{instr[15:8]} (O(1), Bramble-style) + \texttt{len(op)} 32-bit prefix check (\texttt{op>>11 $\in$ {11101,11110,11111}}) $\to$ the matching \texttt{exec16}/\texttt{exec32} arm. Every arm shape-checked --- reserved and UNPREDICTABLE shapes fault loudly (census + fuzz prove it).
+
+
+\subsection{5.2 Exception handling}
+
+Entry (\texttt{take\_exception(sys,mem,irq)}): push 8-word frame \texttt{{R0,R1,R2,R3,R12,LR,retPC,xPSR(T-bit)}} on the current SP (PSP when thread+PSP --- RTOS works); switch to MSP; LR = \texttt{0xFFFFFFF1} (nested handler) / \texttt{0xFFFFFFFD} (thread-PSP) / \texttt{0xFFFFFFF9} (thread-MSP); \texttt{ipsr = 16+irq}; IT saved, sleep cleared, \texttt{exclusive} cleared; thread bank advanced past the frame (FreeRTOS slide fix); VC\_HARDERR halt check; PC = VTOR + vector.
+
+Return (\texttt{exception\_return} on \texttt{0xFFFFFFF0...} in BX/POP-PC): rejects non-F1/F9/FD with fault; \textbf{unstacks from live \texttt{r13} for F1/F9 (the stale-bank bug that caused phantom reboots --- banks pointed at consumed inner frames after nesting)} and the PSP bank for FD; restores r0--r3/r12/lr/retpc/xPSR/SP; re-syncs banks; \texttt{CONTROL.SPSEL}-coherent; pops IT/exception stacks; clears the IABR bit; balances the NVIC pop; re-pends exactly one SysTick debt tick; forces \texttt{r15 = retpc|1} (FreeRTOS stores task entries bit0-clear and relies on forced Thumb). \textbf{No tail-chaining in v1} (\texttt{mod.rs:386} --- the run loop delivers the next pending exception on the next iteration); \textbf{no double-fault lockup} (a HardFault inside HardFault re-enters the handler --- differs from Bramble's M0+ lockup at \texttt{PC=0xFFFFFFFF}, documented here so ports don't assume it).
+
+Delivery (all must hold --- Bramble \S{}5.5 table, same semantics): IRQ enabled in ISER; pending in ISPR; \texttt{PRIMASK==0} (NMI/HardFault exempt --- \texttt{can\_fire}); priority < current (BASEPRI/stack/\texttt{0xFF}); strictly higher-priority nesting only (same-priority never nests); FAULTMASK reads 0 (stub --- MRS SYSm 17/18 returns 0, no masking). Priority model: Reset --3 / NMI --2 / HardFault --1 fixed; SVCall/PendSV/ SysTick via SHPR; IRQ 0--96 via IPR (256 levels, byte per IRQ --- M3, not M0+'s 2-bit nibbles).
+
+
+\subsection{5.3 Timing model}
+
+\texttt{cycles += 1} per retired instruction (\texttt{mod.rs:473}); DWT retires \texttt{1 + flash\_latency} (ACR LATENCY, min 2) without pacing the core:
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Instruction class & Cycles & Notes \\
+\midrule
+\endhead
+ALU (ADD/SUB/MOV/CMP/AND/...) & 1 & Single-cycle \\
+LDR/STR (all variants) & 1 & Interpreter-budget (no 2-cycle memory penalty) \\
+LDM/STM/PUSH/POP & 1 + N & N = register count (same formula as Bramble) \\
+BX/BLX & 1 & No 3-cycle indirect penalty \\
+BL (32-bit) & 1 & No 4-cycle link penalty \\
+B taken / not-taken & 1 / 1 & No pipeline-flush modeling \\
+MUL & 1 & Single-cycle \\
+DWT CYCCNT read & 1 + LATENCY & Only counter sees wait states (fixes \texttt{micros()}) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+The cycle accumulator converts retired instructions to peripheral time: \texttt{timing\_tick} is \texttt{step\_batch} (peripherals read \texttt{INSTRUCTION\_COUNT} deltas); SysTick counts raw budget units (ARM spec); \texttt{timer\_tick/rtc\_tick/systick\_tick} run once per batch, not per instruction (\~{}100K$\times$ cheaper, 3.8$\times$ speedup).
+
+
+\subsection{5.4 CPU state reference}
+
+\texttt{Regs { r[16], xpsr, primask, control, msp, psp }}; \texttt{Cpu { regs, cycles, fault, it\_*, ipsr, exc\_stack, deliver\_irqs, sleeping, dsp, exclusive }}; \texttt{CpuFault { pc, op1, op2, len }}. Rust API: \texttt{new/reset/sp/read\_msp/read\_psp/write\_msp/write\_psp/ take\_exception/exception\_return/run}. JS surface (\S{}8): \texttt{getRegisters/getPc/getSp/setReg/setPc/takeFault/memRead32/ memWriteBytes}.
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 6: Peripherals and Virtual Devices}
+%=====================================================================
+
+Register-level models (\texttt{Full} unless noted); the complete flag/IRQ/DMA
+truth table is \texttt{docs/PERIPHERALS.md} (SVD census 41 Full, 1 Partial-RCC,
+0 stubs). Each subsection below follows the same shape as a Bramble
+\S4.3 row, expanded: base address + IRQ + register table + behavior +
+events + DMA channels + host-side virtual devices.
+
+% --- generated from docs/STM32F1_Guide.md ## 6.1--6.14
+
+\subsection{6.1 GPIO}
+
+Bases: GPIOA \texttt{0x40010800}, GPIOB \texttt{0x40010C00}, GPIOC \texttt{0x40011000}, GPIOD \texttt{0x40011400}, GPIOE \texttt{0x40011800} (HD/CL).
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Offset & Register & Notes \\
+\midrule
+\endhead
+\texttt{0x00} & CRL & Port config low (pins 0--7): MODE[1:0] + CNF[1:0] per pin \\
+\texttt{0x04} & CRH & Port config high (pins 8--15) \\
+\texttt{0x08} & IDR & Input data (read-only; electrical model + slew, see below) \\
+\texttt{0x0C} & ODR & Output data (also pull select for CNF=01 inputs) \\
+\texttt{0x10} & BSRR & Bit set/reset (low half sets, high half resets) \\
+\texttt{0x14} & BRR & Bit reset \\
+\texttt{0x18} & LCKR & Lock sequence + nibble freeze until reset \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Electrical model (\texttt{pin\_level()}): input pull-up/down (CNF=01, ODR bit selects direction), floating input (external driver or 0), push-pull output readback (slew-aware), open-drain (low driven; high released $\to$ external pull or 0), external drivers (JS read callbacks) win over driven state, analog $\to$ 0. \texttt{GPIO\_SLEW} + \texttt{gpio\_set\_slew(n)}: output transitions land in \texttt{pending\_transitions}; IDR shows the old level until settle. ODR/BSRR/BRR write the full register (inputs use ODR for pull selection); output-mode side effects (device callbacks, EXTI) fire for output pins only. LCKR 3-write sequence freezes nibbles. AFIO SWJ\_CFG reserves PA13--15/PB3--4 per debug mode. Pin events: flat \texttt{[port,pin,level]} on NEW driven levels (cap 1024, drop-wholesale), \texttt{takePinEvents()/clearPinEvents()}. Fan-out: EXTI edges, PC13 tamper, PA0 WKUP edge, SPI CS callbacks, ADC analog wires.
+
+
+\subsection{6.2 USART}
+
+Bases: USART1 \texttt{0x40013800} (IRQ37), USART2 \texttt{0x40004400} (IRQ38), USART3 \texttt{0x40004800} (IRQ39), UART4 \texttt{0x40004C00} (IRQ52), UART5 \texttt{0x40005000} (IRQ53) (+ USART6/7/8 slots for HD superset: IRQ71/82/83).
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Offset & Register & Notes \\
+\midrule
+\endhead
+\texttt{0x00} & SR & TXE(7)/TC(6)/RXNE(5)/ORE(3)/FE(1)/LBD(8); \texttt{sr\_read\_armed} clear path \\
+\texttt{0x04} & DR & TX pushes \texttt{UartTx} + TX FIFO; RX pops FIFO (clears RXNE/ORE/LBD/FE) \\
+\texttt{0x08} & BRR & Baud divisor; \texttt{byte\_time = BRR*10} instr (else 6250) \\
+\texttt{0x0C} & CR1 & SBK(0)/TCIE(6)/TXEIE(7)/RXNEIE(5), UE/TE/RE \\
+\texttt{0x10} & CR2 & LBDIE(6)/LINEN(14) \\
+\texttt{0x14} & CR3 & HDSEL(3) loopback/IREN(1)/EIE(0)/DMAT(7)/DMAR(6) \\
+\texttt{0x18} & GTPR & Guard time / prescaler (stored) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+TXE byte-time pacing with IRQ spacing (\texttt{txe\_clear\_until = now + byte\_time}); TXE immediate for polling, IRQ spaced (TXEIE storm note: STM32duino \texttt{Transmit\_IT} wedges without the arm). RX 16-deep FIFO, overflow $\to$ ORE + RXNE + DMA-RX. ORE clears on SR-read + DR-read (RM0008 sequence via \texttt{sr\_read\_armed}); sticky-ORE wedged UART RX permanently before the fix. LIN: SBK self-clears per batch; LBD in LIN mode else FE + \texttt{0x00} byte (\texttt{uart\_inject\_break}). Loopback = HDSEL bit 3 only (IRLP must not trigger it --- old \texttt{1<<2} bug). DMA: USART1 TX ch4/RX ch5, USART2 6/7, USART3 2/3, UART4 11/12, UART5 12/13. Bootloader (AN3155) claims USART1 RX while enabled. IDLE/PE/NE/CTS never set (benign: no error injection).
+
+
+\subsection{6.3 SPI}
+
+Bases: SPI1 \texttt{0x40013000} (IRQ35), SPI2 \texttt{0x40003800} (IRQ36), SPI3 \texttt{0x40003C00} (IRQ51).
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Offset & Register & Notes \\
+\midrule
+\endhead
+\texttt{0x00} & CR1 & DFF(11) 16-bit, CRCEN(13)/CRCNEXT(12), CPOL/CPHA, order, SPE \\
+\texttt{0x04} & CR2 & TXEIE/RXNEIE, FRF(4) TI frame, DMA TX(1)/RX(0) \\
+\texttt{0x08} & SR & TXE(1)/RXNE(0)/CRCERR(4); OVR/MODF/BSY never (sync) \\
+\texttt{0x0C} & DR & Synchronous transfer to ext device / MISO inject / \texttt{SpiTransfer} \\
+\texttt{0x10} & CRCPR & CRC polynomial (reset 7) \\
+\texttt{0x14/18} & RXCRCR/TXCRCR & Running CRC state \\
+\texttt{0x1C/20} & I2SCFGR/I2SPR & I2S mode (triangle \texttt{generate\_i2s\_audio} stub) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+NSS hardware output (SSOE): PA4/PB12/PA15 driven via \texttt{gpio\_exti\_trigger}. Active device = CS-low device else first. 16-bit mode transfers MSB-first as two bytes; \texttt{spi\_take\_miso} inject overrides device bytes. CRC MSB-first (8-bit poly\&FF/init FF, 16-bit init FFFF); NEXT phase clocks TXCRC and compares RXCRC $\to$ CRCERR (DR read clears). FRF TI mode: explicit data path identical, NSS phasing only. DMA: SPI1 TX ch3/RX ch2, SPI2 5/4, SPI3 10/11. Devices: \texttt{SpiFlash} (JEDEC/RDID/status/program/erase, \texttt{add\_spi\_flash}), \texttt{Lcd} 128$\times$64 mono (\texttt{add\_lcd}, \texttt{lcdFb}), \texttt{Touchscreen} ADS7846 deferred-reply (\texttt{add\_touchscreen}, \texttt{touchscreen\_set\_touch}), \texttt{UsartProbe} log tap, software bit-bang SPI (\texttt{add\_software\_spi}, mode-0 rising-edge only).
+
+
+\subsection{6.4 I2C}
+
+Bases: I2C1 \texttt{0x40005400} (EV IRQ31/ER IRQ32), I2C2 \texttt{0x40005800} (EV IRQ33/ER IRQ34) (+ I2C3 slot: EV/ER IRQ72/73).
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Offset & Register & Notes \\
+\midrule
+\endhead
+\texttt{0x00} & CR1 & START/STOP/ACK/PEC/POS/ALERT/SWRST/PE \\
+\texttt{0x04} & CR2 & FREQ + ITEVTEN(9)/ITBUFEN(10)/ITERREN(8) + DMAEN \\
+\texttt{0x08} & OAR1 & ADD[9:0] + ADDMODE(15) 7/10-bit \\
+\texttt{0x0C} & OAR2 & Dual address + ENDUAL \\
+\texttt{0x10} & DR & TX pushes device/\texttt{I2cWrite}, RX pops/\texttt{I2cRead}; R-bit hook \\
+\texttt{0x14} & SR1 & SB/ADDR/BTF/RXNE/TXE/AF/STOPF/SMBALERT/PECERR \\
+\texttt{0x18} & SR2 & MSL/BUSY/TRA/G ENCALL/DUALF \\
+\texttt{0x1C} & CCR & Clock control \\
+\texttt{0x20} & TRISE & Rise time \\
+\texttt{0x30} & PECR & Packet error code \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Master: Idle $\to$ StartSent (SB+BUSY+MSL on START) $\to$ AddrSent (ADDR or AF+NACK+auto-STOP) $\to$ Active (TXE/RXNE+TRA+DMA). DR read clears RXNE+BTF and pulls the next device/\texttt{i2c\_take\_rx} byte; DR write pushes and clears BTF. SR1 read arms ADDR/STOPF; SR2 read clears ADDR. STOP preserves a pending RXNE byte (single-byte NACK+STOP path) else resets. BTF set when ITBUFEN clears mid-transfer, cleared on DR read/write (stuck-BTF wedged EV re-pends before the fix). AF set-on-NACK, cleared on next START/reset. Slave (\texttt{i2c\_inject\_*}): OAR1 7/10-bit + OAR2 dual + general-call match, ADDR/STOPF sequences, RXNE/TXE + EV IRQs, no slave DMA. PEC: CRC-8 poly \texttt{0x07} while PECEN; PEC bit sends/compares. SMBus ALERT: CR1.13 edge $\to$ \texttt{I2cAlert} event (out), inject $\to$ SR1.15 + ERR IRQ (in, W1C). DMA: I2C1 TX ch4/RX ch5 (ch6/7 on AFIO MAPR remap). Devices: \texttt{I2cEeprom} (\texttt{add\_i2c\_eeprom}), \texttt{I2cOled} SSD1306 (\texttt{add\_i2c\_oled}, \texttt{i2cOledFb}).
+
+
+\subsection{6.5 TIM}
+
+Bases: TIM1 \texttt{0x40012C00} (IRQ24), TIM2 \texttt{0x40000000} (IRQ28), TIM3 \texttt{0x40000400} (IRQ29), TIM4 \texttt{0x40000800} (IRQ30), TIM5 \texttt{0x40000C00} (IRQ50), TIM6 \texttt{0x40001000} (IRQ54), TIM7 \texttt{0x40001400} (IRQ55) (+ TIM8--14 slots for HD superset: IRQ70/20/25/26/43/54/51).
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Offset & Register & Notes \\
+\midrule
+\endhead
+\texttt{0x00} & CR1 & CEN, DIR/CMS, ARR preload; mask \texttt{0xFFFEF17F} \\
+\texttt{0x04} & CR2 & MMS (010 = TRGO on update) \\
+\texttt{0x08} & SMCR & Slave SMS/TS (gated/trigger/reset/extclk/encoder) \\
+\texttt{0x0C} & DIER & UIE/CCxIE/BIE/TIE/UDE/CCxDE (UIE $\to$ \texttt{enable\_irq}) \\
+\texttt{0x10} & SR & UIF/CCxIF/BIF --- W0C (\texttt{sr \&= value}) \\
+\texttt{0x14} & EGR & UG $\to$ \texttt{generate\_update} \\
+\texttt{0x18/1C} & CCMR1/2 & CCxS: 0 = output, $\ne$0 = input-capture source \\
+\texttt{0x20} & CCER & CCxE/P/NP polarity + enable \\
+\texttt{0x24} & CNT & Fast-path read (no advance); 16-bit \\
+\texttt{0x28} & PSC & Prescaler (\texttt{PSC+1} divisor) \\
+\texttt{0x2C} & ARR & Reset \texttt{0xFFFF} (RM0008 --- old \texttt{0xFFFFFFFF} wedged catch-up) \\
+\texttt{0x30} & RCR & Repetition counter \\
+\texttt{0x34--40} & CCR1--4 & Compare/capture (input-capture latch target) \\
+\texttt{0x44} & BDTR & TIM1/8 only: DTG/LOCK/BKE/BKP/AOE/MOE \\
+\texttt{0x48} & DCR & DBA/DBL burst window \\
+\texttt{0x4C} & DMAR & Burst port (routed DBA+idx, wraps every DBL+1) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Closed-form advance jumps to event ticks (update wrap + CC matches), bit-identical to per-tick simulation (1409 ms $\to$ 11 ms, 124$\times$). Slave modes via \texttt{itr\_master} (TIM2$\gets$TIM1, TIM3$\gets$TIM2/TIM1, TIM4$\gets$TIM3) + CEN check; encoder via TI1/TI2 + DIR. Dead-time DTG decode narrows \texttt{pwm\_duty = CCR*100/(ARR+1)}. Break: TIM1 BKIN PB12 vs BKP (BKE+MOE $\to$ clear MOE+BIF+BIE; AOE re-arms). Input capture per batch: CCxS $\to$ source pin via AFIO remap + \texttt{tim\_chan\_pin} (TIM2/3/4 remaps), polarity CXP/CXNP, ICPSC, PWM-input both-edges $\to$ period/pulse + \texttt{TimCapture} + IRQ. TRGO (MMS=010) + CC triggers fan out to \texttt{adc\_timer\_trigger}. \texttt{tick\_frozen}/\texttt{rebase} move \texttt{last\_tick} only (no catch-up wedge).
+
+
+\subsection{6.6 ADC}
+
+Bases: ADC1 \texttt{0x40012400} (IRQ18), ADC2 \texttt{0x40012800}, ADC3 \texttt{0x40013C00} (HD; shared IRQ path).
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Offset & Register & Notes \\
+\midrule
+\endhead
+\texttt{0x00} & SR & AWD(0)/EOC(1)/JEOC(2)/JSTRT(3)/STRT(4); direct-assign \texttt{= value \& 0x3F} \\
+\texttt{0x04} & CR1 & AWDIE(6)/JEOCIE(7)/EOCIE(5)/AWDEN/DISCEN/DISCNUM/JAUTO/DUALMOD \\
+\texttt{0x08} & CR2 & ADON/DMA(8)/EOCS(10)/CONT(16)/EXTSEL(17--19)/EXTTRIG(20)/SWSTART(22) \\
+\texttt{0x0C/10} & SMPR1/2 & SMP codes 0--7 $\to$ 14/20/26/41/54/68/84/252 cycles \\
+\texttt{0x14--20} & JOFR1--4 & Injected offsets \\
+\texttt{0x24/28} & HTR/LTR & Analog watchdog thresholds \\
+\texttt{0x2C/30/34} & SQR1/2/3 & Regular sequence (len at SQR1[23:20] --- old [19:16] bug ran len-1) \\
+\texttt{0x38} & JSQR & Injected sequence \\
+\texttt{0x3C--48} & JDATA1--4 & Injected results \\
+\texttt{0x4C} & DR & Regular result (read clears EOC; DUALMOD packs ADC2:ADC1) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Conversion state machine (\texttt{Conv{end\_at,pos,len,cycles}}): \texttt{Tconv = SMP+12.5} cycles at 1 instr = 1 cycle; scheduled on SWSTART/JSWSTART/timer/EXTI/CONT/JAUTO/discontinuous resume. EOC per conversion unless EOCS (sequence-end only); STRT/JSTRT at \texttt{pos==0}; AWD vs HTR/LTR gated on CR1.0; DISCNUM chunks suspend; DUALMOD==6 on ADC1 fans out lockstep slave start/force-complete. Sources (priority): wired GPIO analog (\texttt{gpioSetAnalog}) > DAC output (PA4/PA5) > nominal internal (temp \texttt{0x6EE}, VREF \texttt{0x5D2}, VBAT \texttt{0xC7F}, host-overridable via \texttt{adc\_set\_internal}) > sim value; real sources sample through RC \texttt{V(t)} with \texttt{adcSetRcTau}. External triggers: EXTSEL/JEXTSEL tables (TIM1\_CC1/2/3, TIM2\_CC2, TIM3\_TRGO, TIM4\_CC4, EXTI11 / injected TIM1\_TRGO/CC4, TIM2\_TRGO/CC2, TIM3\_CC4, TIM4\_TRGO, EXTI15), new conversion only when idle. DMA: ADC1$\to$ch1, ADC2$\to$ch2, ADC3$\to$DMA2ch5. \texttt{rebase\_clock} aborts in-flight conv/jconv (stale \texttt{end\_at} completed instantly post-NRST before the fix).
+
+
+\subsection{6.7 DAC}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Offset & Register & Notes \\
+\midrule
+\endhead
+\texttt{0x00} & CR & EN1(0)/EN2(4) gates (\texttt{dma\_request(3/4)} use EN bits as DMAEN) \\
+\texttt{0x08/0C/10} & DHR12R1/DHR12L1/DHR8R1 & CH1 holding (12R \texttt{\&0xFFF}, 12L \texttt{>>4}, 8R \texttt{<<4}) \\
+\texttt{0x14/18/1C} & DHR12R2/DHR12L2/DHR8R2 & CH2 holding \\
+\texttt{0x20/24/28} & DHR12RD/DHR12LD/DHR8RD & Dual holding (splits low/high half) \\
+\texttt{0x2C/30} & DOR1/DOR2 & Readout (updated immediately on any DHR write) \\
+\texttt{0x34} & SR & Stored only \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Enabled channels drive PA4/PA5 analog wires consulted by \texttt{ADC::channel\_voltage()}; \texttt{DacWrite{chan,value}} per channel (dual emits two). No trigger/triangle/noise/wave, no timing.
+
+
+\subsection{6.8 DMA}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Offset & Register & Notes \\
+\midrule
+\endhead
+\texttt{0x00} & ISR & GIF/TCIF/HTIF/TEIF per channel nibble; TCIF\_N = \texttt{(N-1)*4+1} (real HW --- old off-by-one fixed) \\
+\texttt{0x04} & IFCR & Write-1-clears per 4-bit nibble \\
+per-ch \texttt{0x08+ch*0x14} & CCR & EN(0)/TCIE(1)/HTIE(2)/TEIE(3)/DIR(4)/CIRC(5)/PINC(6)/MINC(7)/PSIZE(8--9)/MSIZE(10--11)/PL(12--13)/M2M(14) \\
+\texttt{+0x04} & CNDTR & Count; latched to \texttt{ndtr\_init} at EN rising edge (CIRC reloads it) \\
+\texttt{+0x08} & CPAR & Peripheral address \\
+\texttt{+0x0C} & CMAR & Memory address \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+DIR=1 mem$\to$periph (src CMAR, push to CPAR), DIR=0 periph$\to$mem (absorb CPAR, write CMAR), M2M (CR bit 14) CPAR$\to$CMAR memcpy; size = \texttt{max(psize,msize)*NDTR} (8-bit SPI needs PSIZE/MSIZE=00 --- 16-bit pushes 2$\times$ the wire bytes). Global streams DMA1 ch0--6 $\to$ 0--6, DMA2 ch0--4 $\to$ 7--11 (shared completion bitspace/IRQ table --- local indices collided DMA1-CH4 with DMA2-CH4 before). \texttt{dma\_request(ch)} queues; \texttt{tick()} executes when EN\&\&NDTR>0, then drains only its own streams (\texttt{dma\_take\_completions\_masked}). CIRC: TCIF+HTIF set, NDTR reloads, EN stays (continuous); else TCIF, EN+NDTR cleared. EN write triggers immediate \texttt{do\_xfer} + \texttt{set\_dma\_intr\_info(stream,irq,flags)} with TCIE=bit1/HTIE=bit2/TEIE=bit3 (old 4/3/2 decode fired IRQs on DIR). IRQs DMA1 11--17, DMA2 56--60. Whole pump in Rust (\texttt{rustcpu\_dma\_pump()} builds the op plan and executes against Rust RAM, zero JS; completion signaled LAST so TC IRQs fire after data). See \S{}8.4 for the JS surface.
+
+
+\subsection{6.9 CAN}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Offset & Register & Notes \\
+\midrule
+\endhead
+\texttt{0x000} & MCR & Mask \texttt{0x180FF} (INRQ..TTCM + RESET + DBF; ABOM bit 6 kept) \\
+\texttt{0x004} & MSR & INRQ/SLEEP state \\
+\texttt{0x008} & TSR & CODE/TME/RQCP; old TSR.24--26 level-TX arm stormed (TME0=1 at reset) --- edge-trigger now \\
+\texttt{0x00C/010} & RF0R/RF1R & RX FIFO status (FMP<2 store else FOVR; RFOM on RIR0 read decrements) \\
+\texttt{0x014} & IER & FMPIE/FFIE/FOVIE + ERRIE + TMEIE (rising-with-completion edge) \\
+\texttt{0x018} & ESR & EWG/EPV/BOF/LEC error flags \\
+\texttt{0x01C} & BTR & SILM/LBKM (LBKM loops back through filters; LBKM mask fix kept bit 30) \\
+\texttt{0x180--1AC} & TX0--2 & Mailboxes (TXRQ=TIR.0 $\to$ CODE/TME/RQCP; TTCM TIME stamp \texttt{instr\_count\&0xFFFF<<16}) \\
+\texttt{0x1B0--1CC} & RX0--1 & FIFOs, depth 2 \\
+\texttt{0x200+} & FMR/FM1R/FS1R/FFA1R/FA1R/F0--55 & Filters: 16b$\times$2 mask/list, 32b mask/list; FINIT=1 no match; split CAN2SB clamp 1..27 (reset FMR \texttt{0x2A1C0E01} $\to$ 14) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Identifier: \texttt{tir>>21} for STD and EXT (simplified). TX IRQs edge-triggered (pend once on TXRQ submit + on TMEIE-rising-with- completion-latched; W1C clears); RX/SCE level-gated. Silicon: all 28 banks live in CAN1; CAN2 filter reads 0, writes ignored, match delegated via \texttt{can\_match\_can2()}. Events \texttt{CanTx/CanRx{can,id,len, data[8]}} (11b/29b by IDE). Firmware filter bank 0 is ID-list mode $\to$ inject ID 0 (the periph39 autopilot).
+
+
+\subsection{6.10 RTC / BKP / PWR / FLASH}
+
+RTC base \texttt{0x40002800} (IRQ3). CRH \texttt{0x00} SECIE(0)/ALRIE(1)/OWIE(2) --- RM0008 order (old SECIE/ALRIE swap fixed); CRL \texttt{0x04} SECF(0)/ALRF(1)/OWF(2) W0C, RSF(3), CNF(4), RTOFF(5); PRLH/PRLL \texttt{0x08/0C} (PRL=1M $\to$ 1 CNT/sec); DIVH/DIVL/CNTH/CNTL \texttt{0x10--1C} (writes update \texttt{cnt+last\_cnt}); ALRH/ALRL \texttt{0x20/24} (edge \texttt{last\_cnt<alarm<=cnt}). \texttt{tick()} gated on RTOFF; \texttt{RtcAlarm{alarm}} + IRQ3 on alarm/second/wrap; \texttt{rebase\_clock} moves \texttt{last\_tick}.
+
+BKP base \texttt{0x40006C00} (RM0008 layout): DR1--10 \texttt{0x04--0x28} (u16), RTCCR \texttt{0x2C} (\texttt{\&0x3FF}), CR \texttt{0x30} (\texttt{\&0x03}: TPE.0+TPAL.1), CSR \texttt{0x34} (TEF.8+TIF.9, W1C via CTEF.0/CTI.1). \texttt{bkp\_tamper(rising)} from PC13 input edges: active level by TPAL (0=high,1=low) $\to$ clear all DR, set TEF+TIF, pend TAMPER IRQ2. Output-driven PC13 LED does not tamper.
+
+PWR base \texttt{0x40007000}: CR \texttt{0x00} (\texttt{\&0x1FF}: PDDS.1/LPDS.0/PVDE.4/ PLS.7:5), CSR \texttt{0x04} (WUF.0 RO-except-clear, PVDO.2 RO, EWUP.8 RW). Supply model \texttt{supply\_mv=3300}, \texttt{PVD\_MV=[2200..2900]} thresholds; \texttt{pvdo = PVDE \&\& supply<thr}; CR-write/\texttt{pwr\_set\_supply\_mv} edges fan out via \texttt{exti\_line\_edge(16)}; \texttt{wkup\_edge} (rising+EWUP) latches WUF. Trait: \texttt{pwr\_standby\_selected/pwr\_mode/pwr\_estimate}.
+
+FLASH base \texttt{0x40022000}: ACR \texttt{0x00} (\texttt{\&0xFF}, \texttt{flash\_latency()=ACR\&7} feeds DWT), KEYR \texttt{0x04} (KEY1 \texttt{0x45670123}$\to$KEY2 \texttt{0xCDEF89AB} clears LOCK.7), SR \texttt{0x08}, CR \texttt{0x0C} (\texttt{\&0x3FFF}, STRT.6 rising: WRPR bit \texttt{(AR>>12)\&0xF} $\to$ WRPRTERR.4 else BSY.0), AR \texttt{0x10}, OPTKEYR \texttt{0x14}, OBR \texttt{0x1C} (USER[9:2] settable, \texttt{flash\_wdg\_hw()=OBR.2==0}), WRPR \texttt{0x20}. Guest flash contents immutable (BSY-while-PG is correct silicon --- DFU firmware must not poll it).
+
+
+\subsection{6.11 FSMC / SDIO}
+
+FSMC data: NE1--4 at \texttt{0x60000000/04000000/08000000/0C000000} (16M each), NAND2/3 at \texttt{0x10000000/0x20000000}, PC-CARD at \texttt{0x30000000}; regs at \texttt{0x40000000+}: BCR/BTR$\times$4, PCR/PMEM/PATT$\times$3, ECCR2 \texttt{0xB4}, ECCR3 \texttt{0xB8}, BWTR$\times$4 \texttt{0x104--0x11C}. NOR requires MBKEN.0 (read) + WREN.1 (write); NAND/PC always enabled; \texttt{read\_sized/write\_sized} byte-assemble per access width. NAND ECC: Linux-\texttt{nand\_ecc} row+column Hamming while PCR.ECCEN.6, ECCPS row depth, single-bit-locatable syndrome. \texttt{FsmcAccess{bank:1--7,offset,write,size,value}} on every data access (backing or not). Backing: \texttt{FsmcNor} (\texttt{add\_fsmc\_bank}, \texttt{FSMC.BANK1..7}) + \texttt{Display} parallel LCD (\texttt{0x2A/0x2B} windows, \texttt{0x2C} draw, canned replies); direct \texttt{fsmcWriteByte/fsmcReadByte}. No timing/wait states; missing backing reads 0.
+
+SDIO base \texttt{0x40018000} (IRQ49): POWER \texttt{0x00} / CLKCR \texttt{0x04} / ARG \texttt{0x08} / CMD \texttt{0x0C} (CPSMEN.10 exec, idx 5:0) / RESPCMD / RESP0--3 / DTIMER / DLEN / DCTRL / DCOUNT / STA (CMDREND6/CMDSENT7/DATAEND8/ DBCKEND10/CTIMEOUT2 + dynamic RXACT/TXACT/FIFO flags) / ICR W1C / MASK / FIFOCNT / FIFO \texttt{0x80} (32 words). Synchronous \texttt{exec\_cmd}: no-card $\to$ CMDSENT/CTIMEOUT; CMD0 reset, CMD1 MMC OP\_COND busy-3, CMD2/3 CID/R6, CMD8 R7 / MMC EXT\_CSD, CMD9 CSD (v1 if SDSC byte mode), CMD16 BLOCKLEN, CMD32/33/35/36/38 erase $\to$ \texttt{0xFF}, CMD17/18 READ, CMD24/25 WRITE, CMD55 APP + ACMD41 (busy-3, HCS$\to$byte/block addressing). Empty DLEN completes immediately. DMA \texttt{DCTRL.3 $\to$ dma\_request(11)} (DMA2 CH4); polled + DMA share one path. Backing: \texttt{SdCard} (\texttt{add\_sd\_card("SDIO",data)}: sectors, OCR, EXT\_CSD, CID/CSD v1+v2, R6, block R/W).
+
+
+\subsection{6.12 USB FS / OTG\_FS}
+
+USB FS base \texttt{0x40005C00} (LP IRQ20/HP IRQ19/WKUP IRQ42): EPnR \texttt{0x00--0x1C} (EA/KIND/TYPE, STAT\_TX/RX toggle-on-1, DTOG RO, CTR\_TX/RX W0C + SETUP retire, ISO-type no-STALL $\to$ HP), CNTR \texttt{0x40} (FRES.0 holds reset with no event, PDWN.1 gates all, FSUSP.3 forces SUSP / clear wakes WKUP42, RESUME.4 one frame, CTRM/RESETM/SOFM/ESOFM/SUSPM/WKUPM), ISTR \texttt{0x44} W0C (CTR/DIR/EP\_ID derived), FNR \texttt{0x48} (frame+RXDP), DADDR, BTABLE \texttt{\&FFF8}, PMA \texttt{0x400--0x7FF} 1024 B sparse (\texttt{PMA\_ACCESS=2}: word W at 2W 4B-stride; desc stride 16/ep: DESC0 TX +0/+4, DESC1 RX +8/+12; DB-bulk KIND+bulk ping-pong DTOG, stays VALID first fill). SOF 1 ms engine (FNR/RXDP/SUSP/WKUP; SOF = bus activity --- idle auto-suspend removed; suspend is FSUSP-forced only). \texttt{usb\_reset} (FRES / bus SE0; FRES release is NOT a reset --- only \texttt{usb\_bus\_reset} SE0 + reattach), \texttt{detach} (tokens stop, VALID sticks, SOF freezes, ESOF immediate), \texttt{complete\_in} ($\to$VALID+CTR-clear, powered +attached $\to$ \texttt{UsbIn{ep,data}}, NAK, DTOG), \texttt{deliver\_rx} (VALID required except SETUP always ACK even NAK --- ST never re-arms after status-IN; DADDR filter, \texttt{data\_fits}, NAK+CTR+DTOG). EPnR CTR write-1-no-effect preserves the opposite completion (CDC 2-packet bug fix). STM32duino CDC is EP1-OUT/EP2-IN/EP3-CMD.
+
+OTG\_FS base \texttt{0x50000000} (IRQ67, F105 only): global GOTGCTL/GOTGINT/ GAHBCFG/GUSBCFG/GRSTCTL (CSRST/RXFFLSH/TXFFLSH/AHBIDL)/ GINTSTS+GINTMSK (W1C)/GRXSTSR(peek)/GRXSTSP(pop)/GRXFSIZ/GNPTXFSIZ/ GNPTXSTS/GCCFG (PWRDWN gates)/CID/HPTXFSIZ/DIEPTXF1; device DCFG (DAD)/DCTL (RWUSIG/SDIS/SGONAK/CGONAK)/DSTS/DIEPMSK/DOEPMSK/DAINT/ DAINTMSK/DVBUSDIS/PCGCCTL + IN \texttt{0x900+n*0x20}/OUT \texttt{0xB00+n*0x20} (CTL/INT W1C/TSIZ) $\times$4; host HCFG/HFIR/HFNUM/HPTXSTS/HAINT/HAINTMSK/ HPRT (PCSTS/PCDET/PENA/PRST/PPWR) + HC \texttt{0x500+ch*0x20} (CHAR/SPLT/INT W1C/TSK) $\times$8; FIFOs \texttt{0x1000+n*0x1000} word-only. Device: \texttt{powered=!PWRDWN}, \texttt{link\_down=detached||sdis}, RXFLVL-derived level IRQ, \texttt{xfrsiz} saturating, SOF 72000 instr, \texttt{core\_reset()} = \texttt{fresh()} preserving \texttt{last\_tick+host\_attached} (PHY stays), \texttt{bus\_reset} (USBRST+ENUMDNE, reattach), IN completes when pushed bytes reach XFRSIZ (ST stages TSIZ+EPENA *before* pushing --- zero-length when XFRSIZ==0 with PKTCNT). Host: CHDIS$\to$CHHLT+HCHALTED, CHENA rising (+ \texttt{HostRx} for IN), \texttt{HostTx{ch,ep,setup,data}} on pushed$\ge$XFRSIZ, \texttt{host\_feed\_in} (RXFIFO + DONE BCNT0, \texttt{TSIZ-=len}, XFRC+ACK). \texttt{otg\_bus\_reset/detach/inject\_setup/inject\_out/host\_feed\_in/ host\_attach} (+JS + \texttt{.d.ts}). One shared instance owns regs+FIFOs (SVD splits GLOBAL/HOST/DEVICE/PWRCLK --- \texttt{from\_svd} registers once).
+
+Every peripheral above also funnels through the Wokwi-style event queue where it has one (\texttt{UartTx/SpiTransfer/I2c*/ExtiEdge/AdcDone/ TimUpdate/TimCapture/DacWrite/CrcResult/RtcAlarm/WdogReset/CanTx/ CanRx/FsmcAccess/UsbIn/I2cAlert/HostTx/HostRx/ItmByte} --- drained per batch by \texttt{STM32F1.\_drain\_events()} into the \S{}8.2 callbacks); DMA itself exposes registers, not events (\S{}8.4).
+
+
+\subsection{6.13 NVIC / SysTick / SCB / MPU / Debug}
+
+NVIC window \texttt{0xE000E100--0xE500}: ISER \texttt{0x00--0x1C} (newly-enabled + pending promotes), ICER \texttt{0x80--0x9C}, ISPR \texttt{0x100--0x11C}, ICPR \texttt{0x180--0x19C} (\texttt{0x280} RESERVED-ignored, not an ICPR alias --- old mis-alias fixed), IABR \texttt{0x200--0x21C} RO (writes ignored; \texttt{clear\_active\_bit()} on return cures the phantom-active leak), IPR bytes \texttt{0x200--0x2FF} (via \texttt{0xE000E300}) + words \texttt{0x300--0x3EF}. \texttt{IRQ\_COUNT} 97, \texttt{pending:u128} (OFFSET 16+irq), \texttt{priority[97]}, \texttt{sys\_handler\_priority[16]=0x80}, \texttt{active\_prio\_stack}, \texttt{last\_popped} (hot re-pended IRQ yields to another pending --- TXE can't starve EXTI13 within the 64-take \texttt{intr\_next} budget). \texttt{can\_fire}: PRIMASK blocks except NMI/HardFault, enable-gated ext, prio < current (BASEPRI/stack/\texttt{0xFF}). Fixed NMI 0/HardFault 1, else SHPR (exc 4..15) else IPR else \texttt{0xFF}. SysTick debt: \texttt{elapsed/period} (min 16), phase-preserving \texttt{last\_trigger+=ticks*period}, \texttt{debt=ticks-1} (or \texttt{ticks} if already pending) cap 16; \texttt{systick\_take}: \texttt{debt--} + re-pend (exactly-once per return --- whole-debt drains coalesced and lost ticks before the fix). SysTick regs: CSR \texttt{0x00} (ENABLE/ TICKINT/CLKSOURCE/COUNTFLAG), RVR \texttt{0x04}, CVR \texttt{0x08} (write clears + re-anchors), CALIB \texttt{0x0C=0}. Constants: NMI --14/HARD --13/MEM --12/BUS --11/USAGE --10/SVC --5/PENDSV --2/SYSTICK --1.
+
+SCB window \texttt{0xE000ED00--0xEDFF}: CPUID \texttt{0x00} (\texttt{0x411CC230}), ICSR \texttt{0x04} (PENDSVSET.28/PENDSTSET.26, CLR.27/25, VECTPENDING), VTOR \texttt{0x08} (\texttt{\&FC00}), AIRCR \texttt{0x0C} (KEY \texttt{0x05FA}, SYSRESETREQ $\to$ watchdog reset), SCR \texttt{0x10} (SLEEPDEEP.2 $\to$ deep sleep), CCR, SHPR1--3 \texttt{0x18--0x20} $\to$ NVIC prio, SHCSR \texttt{0x24} (BUSFAULTENA.18/USGFAULTENA.16), CFSR \texttt{0x28} W1C (+MPU MMFSR), HFSR/DFSR/MMFAR/BFAR/AFSR/CPACR, MPU TYPE \texttt{0x90} (\texttt{0x0800})/CTRL \texttt{0x94}/RNR \texttt{0x98}/RBAR/RASR \texttt{0x9C/0xA0} + aliases (VALID latches RNR), debug \texttt{0xF0--0xFC} $\to$ \texttt{swd::scb\_debug\_*}. \texttt{raise\_fault(kind,addr)}: 0/1/2 $\to$ IBUSERR/PRECISERR+BFAR+VALID $\to$ BusFault if enabled else HardFault+FORCED; 3 $\to$ UNDEFINSTR $\to$ UsageFault else HardFault.
+
+MPU: 8 regions RNR/VALID/A1--3/prio/subregions/AP (\texttt{111==110} RO)/ XN/background/PPB-priv+XN; deny read-0/drop + MMFSR/MMFAR + MemManage (or HardFault), CFSR W1C; exec-deny loud halt; priv published on MSR/exception, DMA raw trusted, stacking bypasses. Off fast path: plain-static \texttt{MPU\_ON} + \texttt{\#[cold]} outlines + raw fetch.
+
+Debug slice (\texttt{swd.rs}, transaction-level --- no pin/clock modeling): SWD DPv1 (DPIDR \texttt{0x2BA01477}, CTRL/STAT ACKs + sticky W1C, SELECT, RDBUFF) + MEM-AP (CSW \texttt{0x23000052} SIZE/AddrInc, TAR auto-inc, DRW, BD0--3/CFG/BASE/IDR) + Cortex debug (DHCSR DBGKEY/C\_HALT/C\_STEP, DCRSR/DCRDR incl. MSP/PSP, DEMCR TRCENA + VC\_HARDERR halt) routed from the SCB window \texttt{0xF0--0xFC} on both maps + 4 exact-range watchpoints (halt-after-access, first-trip latch) + minimal JTAG TAP (IDCODE \texttt{0x4BA00477}, BYPASS/DPACC/APACC/ABORT). Hot path: plain-static \texttt{DEBUG\_HALT} (run) + \texttt{WATCH\_ON} (guest data only).
+
+DWT window: CTRL \texttt{0x00}, CYCCNT \texttt{0x04} (cycles += $\Delta$instr $\times$ (1+flash\_latency, min 2); write sets offset; fixes \texttt{micros()/recoverBus} spin). ITM: STIM \texttt{0x000--0x07C} (port 0 only), TER \texttt{0xE00}, TPR \texttt{0xE40}, TCR \texttt{0xE80}, LAR \texttt{0xFB0}; \texttt{ItmByte{port:0, byte}} when TCR.ITMENA + TER[0].
+
+RCC base \texttt{0x40021000}: CR \texttt{0x00} (HSEON.16$\to$HSERDY.17 mirror, PLLON.24$\to$PLLRDY.25, HSION forced), CFGR \texttt{0x04} (SWS follows SW), CIR \texttt{0x08} (CSSF.7, CSSC.23 clears), APB2RSTR/APB1RSTR/AHBENR/APB2ENR/ APB1ENR, BDCR \texttt{0x20} (LSERDY mirrors, BDRST clears), CSR \texttt{0x24} (RMVF.24 $\to$ \texttt{0x0C}). \texttt{sysclk\_hz()} follows SWS (PLL \texttt{fin$\times$mul}, HSE/2, mul$\ge$14$\to$16), HSI/HSE 8 MHz, \texttt{clocks\_hz()} (sys/hclk/pclk1/ pclk2), \texttt{mco\_hz()} (SYS/HSI/HSE/PLL$\div$2), \texttt{fail\_hse()} (clear HSERDY; CSSON $\to$ CSSF+SWS=HSI+NMI --14), \texttt{wake\_from\_stop()} (SWS=00, SW kept). Timing deliberately unscaled.
+
+IWDG base \texttt{0x40003000}: KR \texttt{0x00} (\texttt{0x5555} unlock, \texttt{0xAAAA} reload, \texttt{0xCCCC} enable+reload), PR \texttt{0x04} (3b), RLR \texttt{0x08} (12b), SR \texttt{0x0C} (read-destructive). \texttt{tick\_instructions = 128$\times$div} (div 4--256); \texttt{running = enabled || flash\_wdg\_hw()} (OBR WDG\_SW); free-run \texttt{tick()} + \texttt{rebase\_clock} (NRST re-anchor). \texttt{WdogReset{1}} + reset request on expiry; SR busy clears after one period.
+
+WWDG base \texttt{0x40002C00}: CR \texttt{0x00} (WDGA.7, T6:0, reset \texttt{0x7F}), CFR \texttt{0x04} (EWI.9 \texttt{0x200}, TB presc 1/2/4/8, W6:0), SR \texttt{0x08} (EWIF.0, W0C). \texttt{tick\_inst = 256$\times$presc}; free-run \texttt{tick()} + \texttt{rebase}; underflow clamps \texttt{0x3F}; crossing \texttt{0x3F} $\to$ SR + EWI (IRQ0 if CFR.9) + \texttt{WdogReset{2}} + reset if WDGA; CR-write window check (old>T while WDGA \&\& window$\ne$0 $\to$ immediate reset) + \texttt{refresh(last\_tick=now)}.
+
+CRC base \texttt{0x40023000}: DR \texttt{0x00} (reset \texttt{0xFFFFFFFF}, write feeds MSB-first poly \texttt{0x04C11DB7} $\times$32), IDR \texttt{0x04} (\texttt{\&0xFF}), CR \texttt{0x08} (bit 0 resets DR). \texttt{CrcResult{value}} on DR read. AFIO base \texttt{0x40010000}: EVCR \texttt{0x00}, MAPR \texttt{0x04}, EXTICR1--4 \texttt{0x08--0x14}, MAPR2 \texttt{0x1C}; \texttt{remap\_status} + \texttt{exti\_port} + \texttt{swj\_cfg}. EXTI base \texttt{0x40010400}: IMR/RTSR/FTSR/SWIER/PR + \texttt{exti\_line\_edge}, \texttt{fire\_line()}, standby gating (see \S{}6.9 of the previous revision --- folded here).
+
+
+\subsection{6.14 IRQ number table}
+
+\begin{center}
+\begin{longtable}{llll}
+\toprule
+IRQ & Source & IRQ & Source \\
+\midrule
+\endhead
+--14 & NMI (RCC CSS) & --1 & SysTick (debt model) \\
+--13 & HardFault (escalation) & 0 & WWDG EWI \\
+--12/--11/--10 & MemManage/BusFault/UsageFault & 1 & PVD (EXTI16) \\
+--5 & SVCall & 2 & Tamper (BKP) \\
+--2 & PendSV (ICSR) & 3 & RTC (alarm/second/overflow) \\
+6/7/8/9/10 & EXTI0/1/2/3/4 & 23 / 40 & EXTI9\_5 / EXTI15\_10 \\
+11--17 & DMA1 CH1--7 & 56--60 & DMA2 CH1--5 \\
+18 & ADC1/2 (+ ADC3 path) & 19--22 & CAN1 TX/RX0/RX1/SCE \\
+63+ & CAN2 TX/RX0/RX1/SCE (base 63) & 20/19/42 & USB LP/HP-ISO/WKUP \\
+67 & OTG\_FS (F105) & 42 & OTG WKUP (EXTI18) \\
+24 & TIM1 & 28/29/30 & TIM2/TIM3/TIM4 \\
+50/54/55 & TIM5/TIM6/TIM7 & 70/20/25/26/43/54/51 & TIM8--14 (HD slots) \\
+31/32 & I2C1 EV/ER & 33/34 & I2C2 EV/ER \\
+72/73 & I2C3 EV/ER (slot) & 35/36/51 & SPI1/SPI2/SPI3 \\
+37/38/39 & USART1/2/3 & 52/53/71/82/83 & UART4/5 (+ USART6--8 slots) \\
+49 & SDIO & 54 & TIM6-shared (TIM13 shares 54) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+DMA request map: ADC1$\to$1/ADC2$\to$2/ADC3$\to$13(DMA2ch5); DAC$\to$3/4; USART1 4/5, USART2 6/7, USART3 2/3, UART4 11/12, UART5 12/13; SPI1 3/2, SPI2 5/4, SPI3 10/11; I2C1 TX4/RX5 (6/7 remapped); TIM per-timer update/CC (TIM1 2/+CC, TIM5--7 DMA2); SDIO$\to$11 (DMA2 CH4).
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 7: Tested Firmware and Test Suite}
+%=====================================================================
+
+% --- generated from docs/STM32F1_Guide.md Part 7
+
+\subsection{7.1 Test suite}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Suite group & Command & What it proves \\
+\midrule
+\endhead
+Unit gate & \texttt{node tests/test\_all.mjs} & \textbf{772 asserts}, 60+ groups: every peripheral in isolation (register pokes + \texttt{step\_batch} + events) \\
+Firmware gate & \texttt{node tests/canary.mjs} & 24-peripheral Arduino sketch, \textbf{39 checks} incl. SVC + PendSV (\~{}25 s at 100M) \\
+Full run & \texttt{echo -n "AB" | node pkg/cli.mjs --config=tests/arduino\_periph\_test/config.yaml --max=200000000} & 200M 39/39 \~{}3 s: sync section + async section (DMA TX/RX, UART RX \texttt{B}, TIM2, EXTI, CAN RX ID-0 inject, SysTick, TIM3 PWM, TIM4, RTC alarm) \\
+Browser loop & \texttt{node tests/test\_emulator\_js.mjs} & \texttt{createEmulator().run()} path (the page's exact run loop) \\
+CPU proofs & \texttt{cargo test --release --lib cpu::census \&\& python3 tests/census\_16.py \&\& python3 tests/census\_32.py} & 16-bit census (65,536 halfwords vs Capstone, 0 gaps) + 32-bit structured sample \\
+Diff fuzz & \texttt{python3 tests/fuzz\_diff.py --cases 200 --seed 1} & Differential fuzz vs Unicorn oracle (seeds 1/4 $\times$ 200, 0 divergences) \\
+CoreMark & \texttt{node tests/test\_coremark.mjs} & Known-answer CRCs (200-iter CI + 2000-iter published match) \\
+GDB & \texttt{node tests/test\_gdbstub.mjs} & 35/35 RSP checks (Z0 + Z2/Z3/Z4, regs, mem, step) \\
+Per-board & \texttt{node tests/test\_board\_*.mjs} & BLUEPILL/MAPLEMINI/NUCLEO/GENERIC\_RC builds boot on matched chips \\
+Browser & \texttt{TMPDIR=\~{}/.tmp-pw npx playwright test tests/test\_browser\_site.mjs tests/test\_browser\_demos.mjs} & Site pages 8/8, demos 34/34, boards, seg-decode, gh-pages live \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Batch-boundary timing: peripherals tick between batches, never mid-batch --- tests must be async-style (arm once, poll across batches); only \texttt{svc} is synchronous. \texttt{canRxArmed} resolved from ELF symbols (never hardcoded --- a past hardcode drifted and cost \~{}4 s/run). 200M cap for the full run; 50M stops mid-print (not a deadlock). \texttt{A} (0x41) is reserved for DMA RX, \texttt{B} for UART RX (\texttt{uart\_rx\_pending()} gate); firmware filter bank 0 is ID-list $\to$ CAN inject uses ID 0; periph39 passes \textbf{39/39 on all six F103-map chips}.
+
+
+\subsection{7.2 RP2040/RP2350 comparison}
+
+Bramble (RP2040/RP2350, C99) and this emulator share the philosophy (register fidelity, unmodified firmware, GDB, scripted I/O) but differ in mechanics worth knowing when reading both manuals:
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Topic & Bramble (RP2040/RP2350) & This emulator (STM32F1) \\
+\midrule
+\endhead
+Host language & C99 + POSIX (pthreads/sockets/mmap) & Rust $\to$ WASM + JS ESM \\
+CPU & M0+/M33 Thumb + Hazard3 RV32, icache + JIT & M3 Thumb-2 interpreter, no JIT (interpreter-bound \~{}97\%) \\
+Cores & Dual-core (round-robin or threaded big-lock) & Single core + MSP/PSP banks (RTOS via PendSV) \\
+Memory & 264K/520K SRAM banks, XIP flash + aliases & Per-chip flash/RAM, FSMC windows, bitband, MPU \\
+DMA & Synchronous immediate transfers & Batched Rust pump, completion-last IRQ order \\
+Interrupts & Per-core NVIC, tail-chain/late-arrival & NVIC + 64-IRQ budget + fairness + SysTick debt \\
+USB & Host-enumeration simulation + CDC bridge & FS device + OTG\_FS device/host, scripted hosts \\
+Storage & Flash persistence + FUSE + SD/eMMC + FAT & Flash/SDHC images (no FUSE/FAT mount) \\
+Network & UART-TCP, TAP, WiFi gSPI, VNet mesh & WS bridge only (no guest TCP/IP) \\
+Debug & GDB 16+16 slots, conditional BPs, dual-core threads & GDB Z0--Z4, 4 watchpoints, SWD/JTAG slice \\
+Output & Firmware $\to$ stdout, diagnostics $\to$ stderr & Firmware $\to$ \texttt{getUartOutput()}, diagnostics $\to$ console \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+
+\subsection{7.3 Demo firmwares}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Firmware & What it proves & Suite \\
+\midrule
+\endhead
+periph39 (\texttt{arduino\_periph\_test}) & 24 peripherals, 39 checks & \texttt{canary.mjs} + 200M CLI \\
+blink/echo/comprehensive & Bring-up, UART, legacy 10-check & browser + \texttt{test\_emulator\_js} \\
+fade/timer\_uart/adc\_uart & PWM, TIM IRQ, ADC polling & headless suites \\
+pwm\_wave/servo/dac\_sine & TIM DMA-burst, 50 Hz servo, DAC$\to$ADC & headless + page \\
+rtc\_clock/stopwatch & RTC seconds, EXTI + TIM2 & headless + page \\
+flash\_demo/showcase/ws2812 & SPI flash, 7-device showcase, DMA strip & headless + page \\
+i2c\_scan/i2c\_slave & Wire probe, slave @0x42 & headless + \texttt{i2cCard} \\
+can\_chat/can\_dual & LBKM self-talk, F105 dual-CAN & headless + page \\
+mini\_rtos/sd\_logger & PendSV tasks, SDIO logging & headless + page \\
+usb\_cdc/usb\_serial/otg & FS enum/echo, real stack, OTG dev/host & headless + page \\
+dfu/coremark & Maple DFU, known-answer CPU & headless + page \\
+board\_demo/echo/showcase/rtc & 4 targets $\times$ matched chips & headless + browser \\
+hd\_fsmc & F103RC FSMC + dual DAC & headless + page \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+
+\subsection{7.4 Known divergence}
+
+One firmware-visible workaround remains (both documented in \texttt{pkg/cli.mjs} + \texttt{pkg/emulator.js}): the I2C model flags I2C1 DR writes with the R-bit, and the driver patches guest RAM \texttt{*(0x200002d8)+0x3D} to \texttt{0x22} pre-dispatch so HAL's I2C1 ISR (\texttt{hi2c->Mode == 0x22} MASTER\_RX) reads DR. USART probes are log-only taps (no registration needed; config \texttt{usart\_probe} entries select the stdin UART by name/address).
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 8: JS API Reference}
+%=====================================================================
+
+% --- generated from docs/STM32F1_Guide.md ## 8.1--8.6
+
+\subsection{8.1 Package layout}
+
+\texttt{stm32f1-emu@3.3.0}, ESM, Node $\ge$ 18. Exports: \texttt{.} $\to$ \texttt{pkg/stm32f1.js}, \texttt{./emulator} $\to$ \texttt{pkg/emulator.js}, \texttt{./gdb} $\to$ \texttt{pkg/gdbstub.mjs}, \texttt{./wasm} $\to$ raw glue, \texttt{./cli} $\to$ \texttt{pkg/cli.mjs}; bins \texttt{stm32f1-emu} / \texttt{bluepill-emu}. Files: bridge + wrapper + WASM + GDB + CLI + WS server + \texttt{site/board\_pins.json} + \texttt{svd/}. Raw WASM: 122 exports (do not call directly --- \texttt{emulator.js} owns init/batch policy).
+
+
+\subsection{8.2 High-level API}
+
+Factories \texttt{create/fromELF/fromBin/fromHex}; \texttt{loadELF/loadBin/loadHex/ \_reload/reset}; \texttt{execute/step/stop/close}; \texttt{\_drain\_events} per batch (discriminants 1--22). \texttt{execute()} splits long runs into \texttt{getBatchSize()}-chunked \texttt{step()}s with the transfer drain after every batch, so each batch's GPIO pin changes land before that batch's transfer callbacks (a CS sampled in \texttt{onTransfer} is fresh as of that transfer); reset/load paths clear the accumulated per-USART TX buffers too, so no wrapper state survives a reset. \texttt{gpio.pin('A'..'G'|0..6, 0..15)} $\to$ \texttt{{ on('change')$\to$unsub, read/readInput/setInput/setAnalog }}; \texttt{usart1/2/3} $\to$ \texttt{{ onData/send/output }} (+ USART1 shortcuts \texttt{uartRx/uartOutput}); \texttt{spi1..3} $\to$ \texttt{{ onTransfer/injectMiso }}; \texttt{i2c1..3} $\to$ \texttt{{ onStart/onWrite/onRead/onStop/injectRx }}; \texttt{dma1/dma2} (\texttt{dma[1..2]}) $\to$ \texttt{{ isr/getCcr/getNdtr/getPar/getMar/ setChannel/clearFlags/pending }} (see \S{}8.4); \texttt{adc1..3} (\texttt{adc[1..3]}) $\to$ \texttt{{ setVoltage/setCode }} and \texttt{tim1..7} (\texttt{tim[1..7]}) $\to$ \texttt{{ enabled/duty/frequency }} (see \S{}8.5); top-level \texttt{onExtiEdge/onAdcDone/onTimUpdate/onDacWrite/onCrcResult/onRtcAlarm/ onWdogReset/onCanTx/onCanRx/onTimCapture/onFsmcAccess/onUsbIn/ onI2cAlert/onHostTx/onHostRx/onItmByte}; \texttt{onPeriphWrite/setSymbols/ resolveSymbol/fsmcWriteByte/fsmcReadByte}; re-exports \texttt{parseElf/parseIntelHex/parseSymbolMap}.
+
+
+\subsection{8.3 Low-level API}
+
+\texttt{createEmulator({ firmware, flash\_size?, ram\_size?, vector\_table?, svd?, chip?, js\_peripherals?, uart\_addr?, ext\_devices?, verbose?, batch\_size? }) $\to$ BluepillEmulator} (116 methods --- all of \S{}8.2's underlying calls plus \texttt{run/step/stop/close/reset/setBoot0/getBoot0/ boardInfo/getRegisters/getPc/getSp/setReg/setPc/read32/write32/ memRead32/memWriteBytes/takeFault/swd*/jtag*/periphRead/periphWrite/ addJsPeripheral/getBatchSize/getInstCount} and every inject). \texttt{CHIPS} (8) + \texttt{chipInfo()}. \texttt{ext\_devices}: \texttt{spi\_flash/i2c\_eeprom/i2c\_oled/lcd/touchscreen/ software\_spi/fsmc\_bank ({name,data}|{name,size})/sd\_card}.
+
+
+\subsection{8.4 DMA API}
+
+\texttt{mcu.dma1/dma2} (also \texttt{mcu.dma[1..2]}); low-level \texttt{emu.dmaIsr}, \texttt{emu.dmaGetCcr}, \texttt{emu.dmaGetNdtr}, \texttt{emu.dmaGetPar}, \texttt{emu.dmaGetMar}, \texttt{emu.dmaSetChannel}, \texttt{emu.dmaClearFlags}, \texttt{emu.dmaPending} + raw queue/IRQ \texttt{emu.dmaQueueCount}, \texttt{emu.dmaQueuePeek}, \texttt{emu.dmaQueueAt}, \texttt{emu.dmaPump}, \texttt{emu.dmaTakeAbsorbed}, \texttt{emu.dmaAbsorb}, \texttt{emu.dmaPush}, \texttt{emu.dmaComplete}, \texttt{emu.dmaCompleteMany}, \texttt{emu.irqPending}, \texttt{emu.irqNext}, \texttt{emu.irqReturn}, \texttt{emu.irqFinish}; clocks/power/debug \texttt{emu.rccSysclkHz}, \texttt{emu.rccClocksHz}, \texttt{emu.rccMcoHz}, \texttt{emu.rccFailHse}, \texttt{emu.pwrSetSupplyMv}, \texttt{emu.gpioSetSlew}, \texttt{emu.i2cOledWrites}. DMA1@\texttt{0x40020000} (7ch) / DMA2@\texttt{0x40020400} (5ch) on \textbf{every} chip (builtin + both SVDs), so one surface covers all variants + F105. Channels 1-based; CCR bits \texttt{EN=0 TCIE=1 HTIE=2 TEIE=3 DIR=4 CIRC=5 PINC=6 MINC=7 PSIZE=8-9 MSIZE=10-11 PL=12-13 M2M=14}; TCIF at \texttt{(N-1)*4+1}; every \texttt{irqNext()} pairs with a return. Worked M2M example in \texttt{docs/STM32F1\_API.md} ("DMA").
+
+
+\subsection{8.5 ADC + TIM API}
+
+\texttt{mcu.adc1..3} (also \texttt{mcu.adc[1..3]}) inject the target voltage the converter samples --- the host side of \texttt{analogRead}-style firmware: \texttt{setVoltage(ch, millivolts)} (0..3300 at VREF=3.3V) / \texttt{setCode(ch, code)} (raw 12-bit). Channels 0-15 route to the mapped GPIO pin analog wire (PA0-7, PB0-1, PC0-5 --- the exact source the model samples through its RC sample-and-hold), 16-18 (temp/VREF/VBAT) use the internal override, higher channels fall back to the global sim value. Completion is observed via \texttt{onAdcDone(adc, chan)}.
+
+\texttt{mcu.tim1..7} (also \texttt{mcu.tim[1..7]}) observe PWM/servo/LED/buzzer outputs: \texttt{duty(ch)} (0-100 from CCR/ARR) + \texttt{frequency()} (PSC/ARR + live RCC tree incl. the APB x2 rule) --- both 0 unless CR1 CEN. Update edges arrive via \texttt{onTimUpdate(tim)}.
+
+\begin{lstlisting}[style=js]
+mcu.adc1.setVoltage(0, 1650);   // hold PA0 at mid-scale... await mcu.execute(1_000_000);  
+    // ...run the firmware, read DR back console.log(mcu.tim3.duty(0),
+    mcu.tim3.frequency()); // servo PWM readback
+\end{lstlisting}
+
+\texttt{execute()} splits long runs into \texttt{getBatchSize()}-chunked \texttt{step()}s with the transfer-event drain after every batch, so each batch's GPIO pin changes land before that batch's transfer callbacks (a CS sampled in \texttt{onTransfer} is fresh as of that transfer). Batch introspection lives on the low level: \texttt{emu.getBatchSize()} (default 20000) + \texttt{emu.getInstCount()} (cumulative).
+
+
+\subsection{8.6 Servers and debug}
+
+\texttt{serveGdb({...}) $\to$ {port,emu,close}} (see \S{}3.4); \texttt{pkg/cli.mjs} (\S{}3.1-- 3.3); \texttt{pkg/ws-server.mjs} (\S{}3.5); \texttt{site/board\_pins.json} (Arduino aliases from STM32duino 2.12.0: D13=PA5, D33=PB1, BUT=PB8, D17=PC13).
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 9: Debugging}
+%=====================================================================
+
+% --- generated from docs/STM32F1_Guide.md ## 9.1--9.2
+
+\subsection{9.1 GDB remote debugging}
+
+Setup (mirrors Bramble \S{}9.1 --- same two-terminal shape, different binary and default port):
+
+\begin{lstlisting}[style=sh]
+# Terminal 1: start emulator with GDB server (default port 1234)
+node -e " import('./pkg/gdbstub.mjs').then(async ({ serveGdb }) => {
+  const srv = await serveGdb({ firmware, port: 1234, chip: 'gd32f103c8' });
+  console.log('GDB on', srv.port);
+});"
+# Terminal 2: connect GDB (ARM only --- single Cortex-M3, no RISC-V layout)
+arm-none-eabi-gdb firmware.elf -ex 'target remote :3333'
+\end{lstlisting}
+
+\begin{center}
+\begin{longtable}{ll}
+\toprule
+Command & Description \\
+\midrule
+\endhead
+\texttt{?} & Halt reason (\texttt{T05} + thread) \\
+\texttt{g} / \texttt{G} & Read / write all 17 registers (r0--r12, sp, lr, pc, xpsr, LE hex each) \\
+\texttt{pHEX} / \texttt{PHEX=} & Read / write single register by \textbf{hex} number (\texttt{Pf} = PC --- decimal parse dropped it before) \\
+\texttt{m addr,len} / \texttt{M addr,len:data} & Read / write memory (hex \texttt{Maddr,len:} lengths; bounds \texttt{len $\le$ 0x1000}) \\
+\texttt{c} / \texttt{s} (+ \texttt{vCont;c} / \texttt{vCont;s}, \texttt{c;}/\texttt{s;} forms) & Continue / single step (\texttt{c} resumes halts + re-inserts stepped BKPT; \texttt{s} debug-steps halts) \\
+\texttt{Z0 addr,len} / \texttt{z0 addr,len} & Software breakpoint (16-bit BKPT patch, Thumb-masked \texttt{\&\~{}1}, flash-safe via raw writes; hit restores + resumes AT the insn) \\
+\texttt{Z2/Z3/Z4} / \texttt{z2/z3/z4} & Write / read / access watchpoints $\to$ 4 DWT-style slots (kind map Z2$\to$1/Z3$\to$2/Z4$\to$3; 5th returns \texttt{E01}) \\
+\texttt{vCont?} & Returns \texttt{vCont;c;s} \\
+\texttt{Hc/Hg} (any) & Accepted (single thread --- GDB 15 sends \texttt{Hc0/Hc1/Hc-1}) \\
+\texttt{qfThreadInfo} / \texttt{qsThreadInfo} / \texttt{qC} & \texttt{m1} / \texttt{l} / \texttt{QC1} (single thread \texttt{m1}, not Bramble's \texttt{m1,2} dual-core) \\
+\texttt{qSupported} & \texttt{PacketSize=3fff;QStartNoAckMode+;vContSupported+} (no \texttt{swbreak+/hwbreak+} --- BKPT/watchpoints implicit) \\
+\texttt{qXfer:features:read:target.xml} & Served with offset/length awareness but \textbf{not advertised} (GDB 15 rejects minimal XML; its default ARM layout already matches the 17-reg \texttt{g}) \\
+\texttt{k} / \texttt{D} & OK + close \\
+Ctrl-C (\texttt{0x03}) & Interrupt $\to$ \texttt{S02} \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Registers: ARM-only single layout (17 regs --- no 33-reg RISC-V mode, no dual-core thread selection). Watchpoint stops: \texttt{T05watch:ADDR} / \texttt{T05rwatch:ADDR} / \texttt{T05awatch:ADDR} (halt-after-access --- entered as part of a step, like silicon). Limits: BKPT slots unbounded map (addr $\to$ orig bytes) + single-step \texttt{reinsert} dance; 4 watchpoint slots; \texttt{runUntilEvent()} polls \texttt{step(chunk)} (default 20000) against \texttt{swdTakeTrip()} (outranks same-batch faults) $\to$ \texttt{swdHalted()} $\to$ \texttt{takeFault()} (BKPT-hit vs genuine decode-gap \texttt{S04}) $\to$ stopped. Proven by \texttt{tests/test\_gdbstub.mjs} (35/35) + live GDB-15 sessions; \texttt{tests/gdb\_live\_session.sh} is dev-only. No \texttt{qRcmd} conditional breakpoints (Bramble-only), no \texttt{Z1} hardware breakpoints (BKPT covers it), no semihosting intercept (Bramble BKPT \texttt{0xAB} / EBREAK \texttt{0x20026} --- not implemented here).
+
+
+\subsection{9.2 Debug output and watch tools}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Tool & Call & Meaning \\
+\midrule
+\endhead
+Fault snapshot & \texttt{takeFault()} & One-shot \texttt{[pc,op]} since last call (UNDEFINSTR escalation is symbol-gated; without symbols the legacy tolerant skip applies) \\
+Bus tap & \texttt{onPeriphWrite(fn)} & Every peripheral write \texttt{fn(addr,width,value)} --- write watchers fed per pushed DMA byte, like real HW \\
+Pin feed & \texttt{onPinChange(fn)} & Chip-driven level changes \texttt{fn(port,pin,level)} (also \texttt{takePinEvents()}) \\
+Event queue & \texttt{drainEvents()} & Flat i32 array, 22 discriminants (\S{}8.2) \\
+Symbols & \texttt{setSymbols(mapText)} / \texttt{resolveSymbol(pc)} & Whole-identifier regex; resolve fresh per build (\texttt{canRxArmed}/\texttt{uwTick} drift) \\
+CLI traces & \texttt{--verbose} / \texttt{--regs} & Peripheral traces / register dumps \\
+Batch status & \texttt{process\_batch()} & \texttt{0x80000000} watchdog, \texttt{0x40000000} IRQ pending \\
+SWD/JTAG & \texttt{swd\_*/jtag\_*} & DPv1 (\texttt{0x2BA01477}) + MEM-AP (\texttt{0x23000052}) + DHCSR halt/step + DCRSR/DCRDR (MSP/PSP) + DEMCR + 4 exact-range watchpoints + JTAG TAP (\texttt{0x4BA00477}) --- transaction-level (hot path one mirror branch, cost unmeasurable) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 10: Storage, Networking, Multi-Device}
+%=====================================================================
+
+% --- generated from docs/STM32F1_Guide.md ## 10.1--10.4
+
+\subsection{10.1 Flash images}
+
+Firmware loads into the model flash array at init (ELF segments / HEX data / BIN @ base); guest flash stores drop (\texttt{write8\_raw\_unchecked} --- DFU stages downloads to a 2 KB RAM buffer resolved from ELF symbols for this reason, while the real unlock/program/BSY sequence still runs). No \texttt{-flash storage.bin} write-through file, no sector restore on boot, no save-on-exit (Bramble \S{}10.1 has all three --- not implemented here; re-run \texttt{createEmulator} for a fresh image).
+
+
+\subsection{10.2 SD card}
+
+File-backed SDHC image (\texttt{add\_sd\_card("SDIO", data)}): CID/CSD v1+v2 / OCR / RCA derived, CSD capacity from image size, sector R/W shared with the MMC path (CMD1/EXT\_CSD/erase-\texttt{0xFF}, latch-first; HS200/RPMB/ boot partitions out). SDIO host: CMD0/1/2/3/6/7/8/9/12/13/16/17/18/ 24/25/32/33/35/36/38/55 + ACMD41 (busy-first power-up), 32-word FIFO, DATAEND/DBCKEND/CMDREND/CMDSENT/CTIMEOUT + MASK-gated IRQ49, DMA2 CH4 shared polled/DMA path, SDSC byte-addressing (HCS=0 $\to$ ARG/blocklen, CSD v1, CCS-clear OCR). Bramble's SPI-mode CMD set (CMD0/8/9/10/12/ 13/16/17/18/24/25/55/58 + ACMD41, CSD v2.0, "BRMSD") overlaps on commands but differs on bus (SPI vs SDIO) --- port tests, not code. No SPI eMMC (\texttt{SdCard} is SD-family only; Bramble CMD1/EXT\_CSD-via-CMD8 eMMC "BRMMC" is a documented non-gap), no FUSE mount, no FAT driver (Bramble \S{}10.3--10.4 --- out of scope by decision).
+
+
+\subsection{10.3 Networking}
+
+\texttt{pkg/ws-server.mjs <firmware.elf> [--port=8080] [--max=N]}: serves \texttt{site/} over HTTP, streams emulator frames over WS at \~{}60 fps (\texttt{step(20000)} per tick, idle with no clients). Inbound JSON: \texttt{uart\_rx {addr?,byte}} $\to$ \texttt{uartRxAddr}, \texttt{gpio\_set {port,pin,high}} $\to$ \texttt{gpioSetInput}, \texttt{can\_inject {addr,tir,tdtr,tdlr,tdhr}}, \texttt{board\_reset} $\to$ \texttt{reset()} + \texttt{{type:resetDone,bootloader}}, \texttt{board\_boot0 {high}} $\to$ \texttt{setBoot0}; bad JSON ignored. Outbound \texttt{hello {firmware}} on connect + \texttt{{e,p,fps,t}} frames (\texttt{e} = flat events --- \texttt{Array.from} Int32Array for JSON; \texttt{p} = pin triples; 20K batch $\approx$ 1.1 ms). \texttt{site/ws-viewer.html} decodes all 22 event types (UART terminal, 48-pin grid click-to-toggle, event log, FPS/instr, 2 s reconnect). No guest TCP/IP, TAP/NAT, WiFi gSPI, VNet mesh, or multi-instance Unix-socket wiring (Bramble \S{}11 --- out of scope by decision; the WS bridge is the closest template for an OpenHW bridge).
+
+
+\subsection{10.4 Multi-device}
+
+Page-driven virtual devices through the event queue (FSMC LCD model end-to-end in \texttt{tests/test\_fsmc\_display.mjs} --- the MCU writes LCD command/data over FSMC BANK1 and a JS \texttt{FsmcLcd} class accumulates its register + framebuffer, exactly the path compiled C takes). WS clients attach/detach live; \texttt{ext\_devices} at create for wired chips (spi\_flash/i2c\_eeprom/i2c\_oled/lcd/touchscreen/software\_spi/ fsmc\_bank/sd\_card with \texttt{peripheral/address/jedec\_id/cs/file/data/ width/height/name/size} shapes). No TMP102-style pluggable SDD framework string (\texttt{-sdd thermometer:...}) --- the equivalent here is \texttt{register\_js\_peripheral(base,size,read,write)} (last-wins shadowing) + \texttt{--periph-plugin} on the CLI.
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 11: Performance}
+%=====================================================================
+
+% --- generated from docs/STM32F1_Guide.md Part 11
+
+\begin{itemize}[leftmargin=*]
+\item Headless \textbf{\~{}70M IPS} (200M \~{}2.7--2.9s, shared-box $\pm$30\%) with full MPU enforcement; browser \~{}96 MIPS headless / multi-MIPS interactive. Interpreter-bound (\~{}97\% in \texttt{rustcpu\_run}): no micro-opts without a cpu-prof win.
+\item \textbf{No instruction cache, no JIT} (Bramble \S{}12.1--12.3 has both: 64K icache + 16K JIT blocks \~{}1.5$\times$, RV icache 99.97\%). The fetch path is a raw \texttt{read16\_raw} + \texttt{len(op)} + direct \texttt{exec16}/\texttt{exec32} dispatch every instruction --- measured fast enough (\~{}70M IPS) that neither structure paid for itself; the only caching is the bus \texttt{last}-slot temporal fast path + binary search over sorted slots (\S{}12, \texttt{src/bus.rs}).
+\item \textbf{No host threading} (Bramble \S{}12.4: one pthread per core, big-lock + quantum + WFI condvar + \texttt{/tmp/bramble-corepool.reg}). Single-threaded WASM needs no atomics (\texttt{MPU\_ON}/\texttt{DEBUG\_HALT}/\texttt{WATCH\_ON} are plain statics; \texttt{Rc/RefCell} throughout with \texttt{unsafe Sync}); WFI halts the run loop until the next batch dispatch wakes it.
+\item Landed wins: per-batch tick 3.8$\times$ (once per batch, instruction-delta); closed-form timer advance 124$\times$ (1409$\to$11 ms); hookless counting \~{}20\%; number (not BigInt) counters \~{}19\%; batch 20K free (5$\times$ latency cut); MPU fast path (30\% $\to$ \~{}5\% via \texttt{MPU\_ON} mirror + cold outlines + raw fetch); adaptive 20K/50K; \texttt{batch\_size} override; \texttt{PROFILE} env timing (\texttt{emu/dma/batch/irq/pin} split + MIPS line in \texttt{emulator.js run()}).
+\item \~{}1B gate evals/run: ANY per-access call shape costs \~{}30\% in V8 --- only zero-call + small-hot-skeleton recovered it (measured 2.6$\to$3.9$\to$2.8s across variants).
+\item Batch-boundary timing: peripherals tick between batches, never mid-batch --- tests must be async-style (arm once, poll across batches); only \texttt{svc} is synchronous. IRQ latency 20K $\approx$ 1.1 ms.
+\item Benchmarks: \texttt{tests/bench.mjs} (peripheral microbench: bare/GPIO+UART/ NVIC+IRQ/mixed + codeHook overhead), \texttt{pkg/bench\_dual.mjs} + \texttt{pkg/bench\_merged.mjs} (legacy Unicorn Path-A A/B: native wins \~{}3.5$\times$ periph39, \~{}5.5$\times$ blink --- kept for history, non-portable hardcoded Unicorn path inside).
+\end{itemize}
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 12: Design Decisions and Trade-Offs}
+%=====================================================================
+
+% --- generated from docs/STM32F1_Guide.md Part 12
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Decision & What was chosen & What was rejected (and why) \\
+\midrule
+\endhead
+Correctness over new peripherals & Every modeled bit proven by a failing-then-passing test; unmodeled bits read 0 (\texttt{docs/PERIPHERALS.md}, never stubbed) & Lying stubs that return plausible-but-wrong values \\
+Instruction-budget timing (\S{}5.3) & 1 instr = 1 cycle; the one decision everything else follows & Wall-clock/PLL rescale (9$\times$ every delay loop, breaks all firmware budgets) \\
+Batched DMA + completion-last IRQs & Deterministic, zero-JS, correct order & Cycle-paced DMA throttling (same line Bramble draws, \S{}14.2) \\
+64-IRQ budget + \texttt{last\_popped} fairness & Hot IRQs (TXE) alternate with pendings; bits coalesce intra-batch (one delivery per batch per IRQ --- use 20K batches for rate-accurate tests) & Unbounded dispatch (starvation) / per-instruction delivery (\~{}100K$\times$ cost) \\
+Half-reset NRST & Model state only (CPU/RAM reloaded by the driver) & Full \texttt{init()} (would switch F105$\to$F103 maps) \\
+Lenient unknowns & Unknown CAN/SDIO commands succeed benignly; unmapped reads return 0; faulting firmware hits the \texttt{while(1)} default handler (realistic hang, symbol-gated escalation) & Loud faults for every unknown (breaks lenient real firmware) \\
+No pin-level SWDIO & Transaction-level DP host API & Clocked SWDIO + turnaround (\~{}1B wire events/run --- evaluated, rejected) \\
+No JIT/icache & Raw fetch + direct dispatch (\~{}70M IPS is enough) & Bramble-style 64K icache + 16K JIT blocks (didn't pay for itself here) \\
+Single-threaded WASM & Plain statics, \texttt{Rc/RefCell}, no atomics & Bramble big-lock + quantum + core-pool registry (no second core to feed) \\
+No FUSE/FAT/persistence & Images in, images out & Flash persistence file + FUSE mount + FAT driver (no consumer) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 13: Repository Structure}
+%=====================================================================
+
+% --- generated from docs/STM32F1_Guide.md Part 13
+
+\begin{lstlisting}[style=c]
+stm32f1-emu/ |--- Cargo.toml / Cargo.lock
+Rust crate (cdylib+rlib, wasm-bindgen/js-sys/log/svd-parser) |--- package.json             
+    npm stm32f1-emu@3.3.0 (exports ., ./emulator, ./cli, ./gdb, ./wasm) |--- pkg/          
+    emulator.js / stm32f1.js / gdbstub.mjs / ws-server.mjs / cli.mjs + WASM + .d.ts |  
+    |--- bench_dual.mjs / bench_merged.mjs   legacy Unicorn Path-A benches (history only) |
+    `--- index.html                 minimal .bin-only demo (no presets/events) |--- site/  
+    Pages root: index.html + worker.js + ws-viewer.html + docs hub + docs-src/ mirrors |  
+    |--- worker.js                  module Worker:
+    init/run/stop/uart/gpio/USB/I2C/OTG/host-trace protocol |   |--- board_pins.json       
+    Arduino aliases (STM32duino 2.12.0: D13/D33/BUT/D17...) |   |--- sync-docs.mjs         
+    mirrors 22 docs -> docs-src/ + docs.json (CI drift guard) |   `--- *.elf / *.bin       
+    shipped firmware + device images (force-added, build/ ignored) |--- src/cpu/           
+    thumb.rs (decoder) / mod.rs (run+exceptions) / mem.rs (FlatMemory) / regs.rs |         
+    + census.rs / isa_tests.rs / core_tests.rs / diffuzz.rs / smoke.rs |---
+    src/peripherals/               adc afio bkp bootloader can crc dac dma dwt exti flash
+    fsmc gpio i2c itm |                                  iwdg mod (bus+routing) nvic otg
+    pwr rcc rtc scb sdio spi swd sw_spi systick |                                  tim
+    usart usb wwdg (.rs each) |--- src/ext_devices/               spi_flash /
+    i2c_eeprom+oled / lcd / touchscreen / fsmc_nor / sd_card / |                           
+    display (FSMC LCD) / usart_probe + mod.rs registry |--- src/bus.rs                    
+    sorted slots + binary search + tick_indices + last-wins overlap |--- src/system.rs     
+    WasmSystem (bus+NVIC+DMA queues+events+MPU+SWD) + INSTRUCTION_COUNT |---
+    src/interrupts.rs              64-IRQ budget intr_next |--- src/native.rs              
+    rustcpu_* + swd_* wasm boundary (NATIVE process-global) |--- src/lib.rs                
+    all wasm exports (board_*, init, step/process_batch, drain_events, injects...) |---
+    svd/                           STM32F103.svd + STM32F105xx.svd |--- tests/             
+    test_all.mjs (772) + canary + ~50 suites + ~30 firmwares + OTG bare-metal |            
+    + census_*.py + fuzz_diff.py + bench.mjs + gdb_live_session.sh (dev-only) |--- docs/   
+    source docs (this Guide + API + USAGE + PERIPHERALS + ...) |--- template/ / examples/ /
+    scripts/ |--- docs/STM32F1_Guide.md          this file (website Guide entry) |---
+    docs/STM32F1_Technical_Manual.tex  pdflatex source (-> STM32F1_Technical_Manual.pdf)
+    `--- ignore/                        UNTRACKED local reference only (Bramble docs; never
+    committed)
+\end{lstlisting}
+
+---
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 14: Version History}
+%=====================================================================
+
+% --- generated from docs/STM32F1_Guide.md Part 14
+
+\subsection{Version history}
+
+\begin{center}
+\begin{longtable}{lll}
+\toprule
+Version & Date & Key features \\
+\midrule
+\endhead
+3.3.0 & 2026-10-05 & ADC + TIM wrapper classes, per-batch event ordering, batch introspection \\
+3.2.0 & 2026-09-26 & DMA + clocks/power/debug JS surface, watchdog proofs (772), repo rename \\
+3.1.0 & 2026-09-12 & OTG\_FS device/host, Maple DFU, SWD/JTAG slice + GDB Z2/Z3/Z4 \\
+3.0.1/3.0.0 & 2026-09 & Real-stack USB (BTABLE-16, PMA-1K, SETUP-ACK, SOF-activity), docs viewer + sync \\
+2.1.0 & 2026-09 & Chips/IDCODE, GDB stub, I2C slave/10-bit, USB SOF/DB/ISO, TIM burst, demos \\
+2.0.0 & 2026-09 & Native Rust CPU replaces Unicorn (\~{}3.5$\times$: 200M 9.5$\to$2.7 s) \\
+1.4.0 & 2026-08 & Bus, JS peripherals, GPIO electrical, ADC/FSMC/sleep/SVC, DMA fixes, WS2812 \\
+1.3.0--0.1.0 & 2026-08 & Init release train (Unicorn era $\to$ native cutover; see \texttt{docs/PATH\_B.md}) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+
+
+
+
+
+
+%=====================================================================
+\section{Part 15: External References}
+%=====================================================================
+
+% --- generated from docs/STM32F1_Guide.md Part 15--17 (tail)
+
+\subsection{External references (annotated)}
+
+\begin{center}
+\begin{longtable}{ll}
+\toprule
+Source & Pins down in this manual \\
+\midrule
+\endhead
+ST RM0008 (F103 reference manual) & Every register offset/mask/reset in \S{}6.1--\S{}6.13; CCR bit order (\S{}8.4); AP/XN, SHPR/SHCSR, W1C rules \\
+ST STM32F103/F105 SVDs (\texttt{svd/}) & Map windows + IRQ numbers (\S{}4.3, \S{}6.14); F105 CAN2/OTG delta; core auto-register fallback \\
+STM32duino 2.12.0 & Arduino core the demos compile against; \texttt{board\_pins.json} aliases (D13/D33/BUT/D17); \texttt{HAL\_UART\_Transmit\_IT} TXE requirement \\
+CoreMark 1.0 & Known-answer CPU check (\S{}7 table); UMLAL proof; published list/matrix/state match \\
+Capstone (test-only) & 16/32-bit census oracle (\S{}7 table; \texttt{tests/census\_*.py}) \\
+Unicorn 2.1.4 (test-only) & Differential-fuzz oracle (\texttt{tests/fuzz\_diff.py}); never shipped \\
+wasm-pack 0.14.0 / wasm-bindgen 0.2.126 / Binaryen 132 & Byte-exact WASM build (\S{}2.2; CI CODE-section guard) \\
+xpack-gcc 14.2.1 / arm-none-eabi-gdb 15 & Bare-metal OTG demos + live GDB sessions (\S{}7 table, \S{}9.1) \\
+GDB RSP & Command table semantics (\S{}9.1); \texttt{T05watch:} stops; 17-reg layout \\
+Pico SDK / RP2040+RP2350 datasheets / ARM DDI 0484/0419 & Bramble-side references (\S{}7.1 comparison) --- not STM32 sources \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+
+\subsection{Glossary}
+
+\begin{center}
+\begin{longtable}{ll}
+\toprule
+Term & Meaning \\
+\midrule
+\endhead
+BKPT & Breakpoint instruction (16-bit \texttt{0xBE00}; GDB Z0 patches it into flash) \\
+BRR & Baud-rate register (USART) / bit-reset register (GPIO) --- context disambiguates \\
+CCR & DMA channel configuration register (not TIM capture/compare --- also context) \\
+CSR & Control/status register (SysTick CSR, SDIO STA-class, USB CNTR/ISTR family) \\
+DWT & Data Watchpoint and Trace (CYCCNT + comparator slots for GDB Z2/Z3/Z4) \\
+EWI & Early-wakeup interrupt (WWDG counter crossing \texttt{0x40}) \\
+HSI/HSE/LSI/LSE & High/low-speed internal/external oscillators (8 MHz HSI/HSE modeled; LSI/LSE clock IWDG/RTC) \\
+IFCR/ISR & DMA interrupt-flag clear / interrupt-status registers \\
+MPU & Memory Protection Unit (8 regions; \S{}5) \\
+PMA & USB packet memory area (1024 B window \texttt{0x40006000--0x40006400}) \\
+RSP & GDB Remote Serial Protocol (\S{}9.1) \\
+SVD & System View Description XML (map source; \texttt{svd/}) \\
+W1C & Write-1-clears (flag-clear convention: IFCR, ISTR, PR, SR) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+
+\subsection{Document history}
+
+\begin{center}
+\begin{longtable}{ll}
+\toprule
+Date & Change \\
+\midrule
+\endhead
+2026-09-26 & First full-manual cut: 15 parts from the repo tree + Bramble shape; \texttt{scripts/guide\_to\_tex.py} converter; pdflatex source; website Guide entry \\
+2026-09-27 & Bramble-depth pass: CPU structs + full ISA table + exception/delivery/lockup (\S{}5.1--\S{}5.4), per-peripheral register tables (\S{}6.1--\S{}6.14), RSP table (\S{}9.1), storage/networking split (\S{}10.1--\S{}10.4), decision matrix (\S{}12), annotated references + glossary (\S{}15--\S{}16) \\
+2026-10-05 & 3.3.0 API pass: ADC + TIM wrapper classes (\S{}8.5), per-batch event ordering, \texttt{getBatchSize}/\texttt{getInstCount}, version-history row \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\end{document}
