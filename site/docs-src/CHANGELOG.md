@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] — ADC/TIM observation hardening (hook-contract work)
 
+### Dispatch: fast-tag chain removed (+10.7% on the heaviest firmware)
+- `exec16` guarded the decode table with a `fast_tag()` if-chain (up to 16
+  compares, ordered by an older census). In the current binary that chain was
+  a **net cost on every workload**: dfu's `ADD sp,#8` (6.25% of its
+  instructions) missed all 16 checks and paid them before every table load.
+- Dispatch is now the decode table alone (`optable()[op]`), the table being
+  the source of truth for `classify16` (the removed shortcut had an
+  exhaustive equivalence test).
+- Same-process two-module alternating A/B, 50M windows (see the measurement
+  rule below): **dfu +10.7%**, coremark +3.6%, periph +1.7% — dfu 8/8 pairs
+  positive. Absolute dfu on that quiet window: **80.7 MIPS best**, ~78 median.
+- `fusion_live()` folds to `true` in non-test builds: it was a mutable-static
+  load in each of the 42 fusion guards on the hot path. The differential
+  suites keep their fused-vs-legacy toggle natively (`fusion_off`, test-only).
+
+### Measurement rule (learned the hard way this sprint)
+- P-cores on this shared box drift ±40% within minutes; rotated cross-process
+  pairs cannot resolve changes below ~5%.
+- E-core windows are tight (±1%) but can **invert the sign** of code-size
+  changes: inlining `fetch32_raw`'s flash fast path into `run` measured
+  **+8.8% on the E-core (6/6 pairs)** and **−9% on the P-core (10/10 pairs)**.
+- Decision metric: a same-process **two-module alternating A/B** — load the
+  old and the new wasm side by side, warm both, alternate 50M instruction
+  windows (rotate which runs first), take the median of per-pair ratios.
+- Rejected with that harness: `opt-level = 2` (−20%), unaligned `u32`/`u16`
+  accessors replacing the byte forms (LLVM already merges them; −2%),
+  `it_n` hoisted out of the fusion guards (−3.8%), compile-time `optable`
+  instead of `OnceLock` (−2.5%), MPU-mirror + IRQ-gate loop micro-cuts
+  (−1.2%). The block cache below stays reverted for the same reason.
+
 ### Evaluated and reverted — decoded block cache
 - A 512-slot decoded block cache for straight-line flash code (per-halfword
   kind/op/o2 entries, fusion-aware replay, one PC compare per hit) measured

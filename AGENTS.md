@@ -898,6 +898,41 @@ arm-none-eabi-objdump -d tests/arduino_periph_test/build/arduino_periph_test.ino
   verify with `node /tmp/opencode/ab2.mjs`-style interleaving, never
   sequential before/after runs.
 
+### 48. Dispatch: fast-tag chain removed (+10.7% dfu) + the two-module A/B harness [this sprint]
+- **`exec16` dispatched through a `fast_tag()` if-chain** (up to 16 compares,
+  ordered by an old census) before falling back to the 64 KB decode table.
+  A dynamic unfused-pair census showed dfu's `ADD sp,#8` (6.25% of its
+  instructions) missed all 16 checks, so every table load paid the chain
+  first. Dispatch is now the table alone (`optable()[op]`; the chain had an
+  exhaustive `classify16` equivalence test, so nothing unproven was dropped).
+- **`fusion_live()` folds to `true` in non-test builds** — it was a
+  mutable-static load inside each of the 42 fusion guards on the hot path.
+  `fusion_off` / `FUSION_OFF` are `#[cfg(test)]` only; the native
+  differential suites still drive fused-vs-legacy.
+- **Measured (same-process two-module alternating A/B, 50M windows):
+  dfu +10.7% (8/8 pairs), coremark +3.6%, periph +1.7%.** Absolute on the
+  quiet window: dfu best **80.7 MIPS**, median ~78; coremark ~89; periph ~76.
+- **The harness is the sprint's other deliverable** (`/tmp/opencode/ab_two2.mjs`):
+  load old and new wasm side by side in ONE process, warm both, alternate
+  50M windows rotating the order, median of per-pair ratios. It resolves
+  ~1% on a box where rotated cross-process pairs swing ±40%.
+- **E-cores can invert the sign of code-size changes**: inlining
+  `fetch32_raw`'s flash fast path into `run` = **+8.8% E-core (6/6)** and
+  **−9% P-core (10/10)**, exactly the bloat the source comment warned about.
+  E-core readings remain useful only as a tie-breaker for non-layout changes.
+- **Rejected with the harness** (all measured against the previous build):
+  `opt-level = 2` −20%, unaligned `u32`/`u16` accessors −2% (LLVM already
+  merges the byte forms — the micro-optimization was a no-op plus layout),
+  `it_n` hoisted to a `no_it` local −3.8%, compile-time `optable` replacing
+  `OnceLock` −2.5%, MPU-mirror + IRQ-gate micro-cuts −1.2%. Cumulative
+  lesson: in this module code *shape/placement* moves results by ±3–10%,
+  so every change must be A/B'd, including "obviously faster" ones.
+- **Verified**: `test_all` 797/797, canary 39/39 @100M, coremark 5/5,
+  dfu 51/51, mini_rtos 6/6, emulator.js 3/3, formats 14/14, esm 4/4,
+  gdbstub 35/35, chips 16/16, `cargo test --release --lib` 131/131,
+  browser demos 34/34 (Playwright), `pkg/`↔`site/` byte-identical
+  (`2232ca85…`), wasm byte-reproducible with the pinned toolchain.
+
 
 
 ## Next Phase — Long-term Optimizations

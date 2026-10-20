@@ -275,6 +275,7 @@ fn shift_op(v: u32, typ: u32, amt: u32, ci: u32) -> (u32, u32) {
 /// checks never fire and every pair takes the legacy sequential path.
 /// Checked LAST in each guard chain (only on shape match), so production
 /// cost is ~zero. Tests run snippets both ways and compare full state.
+#[cfg(test)]
 static FUSION_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hoist kill-switch (same differential role as FUSION_OFF): when set, the
@@ -317,13 +318,26 @@ fn hoist_live() -> bool {
     !HOIST_OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
 pub(crate) fn fusion_off(on: bool) {
     FUSION_OFF.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[inline(always)]
+#[inline(always)]
 fn fusion_live() -> bool {
-    !FUSION_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    // Production always runs fusion: folding the toggle to a constant here
+    // removes a mutable-static load from every fusion guard on the hot path.
+    // The differential suites (native `cfg(test)`) still drive fused-vs-legacy
+    // comparisons through `fusion_off`.
+    #[cfg(test)]
+    {
+        !FUSION_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 /// Bcc-shape probe for fused seconds: Bcc but never SVC/UDF (DF00/DE00 live
@@ -1493,7 +1507,7 @@ pub fn exec16(
     // in-bounds for the 65536-entry table (same containment argument as
     // the `get_unchecked` uses in mem.rs) — and it matters: a bounds
     // check + load on every dispatch measured ~2% on tight loops.
-    let tag = fast_tag(o).unwrap_or_else(|| unsafe { *optable().get_unchecked(op as usize) });
+    let tag = unsafe { *optable().get_unchecked(op as usize) };
     match tag {
         ARM_HI_BX => {
             // v3 fusion, dynamic-census driven (fusion_live() last each line):
