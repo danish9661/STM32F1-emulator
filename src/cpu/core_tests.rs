@@ -682,4 +682,59 @@ fn deep_nesting_canaries_unwind_exactly() {
     assert_eq!(cpu.regs.msp, 0x200002C0);
 }
 
+/// Sub-batch SysTick VAL: a guest loop reading VAL mid-slice sees the
+/// down-counter move (run-loop progress mirror), not the batch-start
+/// value. Without the mirror the stored value would still be LOAD.
+#[test]
+fn systick_val_moves_mid_batch() {
+    let _held = crate::test_util::lock();
+    init();
+    let sys = sys();
+    // SysTick LOAD=71999 enabled at instruction count 0.
+    sys.p.write(sys, 0xE000_E014, 4, 71999);
+    sys.p.write(sys, 0xE000_E018, 4, 0);
+    sys.p.write(sys, 0xE000_E010, 4, 0x7);
+    // Guest loop: ldr r2,[pc,#8] (=&VAL); ldr r0,[r2]; str r0,[r1]; b loop.
+    let mut mem = FlatMemory::new(0x100, 0x100);
+    mem.load(
+        &[0x02, 0x4A, 0x10, 0x68, 0x08, 0x60, 0xFB, 0xE7,
+          0x00, 0x00, 0x00, 0x00, 0x18, 0xE0, 0x00, 0xE0],
+        0x0800_0000,
+    );
+    let mut cpu = Cpu::new(0x20000100, 0x0800_0001);
+    cpu.dsp = false;
+    cpu.deliver_irqs = false;
+    cpu.regs.r[1] = 0x2000_0000;
+    let n = cpu.run(sys, &mut mem, 3000);
+    assert!(cpu.fault.is_none(), "{:?}", cpu.fault);
+    assert_eq!(n, 3000);
+    let stored = mem.read32(0x2000_0000);
+    let elapsed = 71999u32.saturating_sub(stored);
+    assert!(
+        elapsed > 2000 && elapsed < 3100,
+        "VAL moved mid-batch (elapsed {} stored {})",
+        elapsed, stored
+    );
+}
+
+/// WFI fast-forward: one rustcpu_run slice spans the whole sleep to the
+/// next SysTick deadline (credited as executed instructions), and the
+/// driver's process_batch then pends the tick that wakes the core.
+#[test]
+fn wfi_run_fast_forwards_to_next_systick() {
+    let _held = crate::test_util::lock();
+    init();
+    let sys = sys();
+    // SysTick period 1000 (LOAD=999), enabled at instruction count 0.
+    sys.p.write(sys, 0xE000_E014, 4, 999);
+    sys.p.write(sys, 0xE000_E018, 4, 0);
+    sys.p.write(sys, 0xE000_E010, 4, 0x7);
+    crate::native::rustcpu_init(0x20000100, 0x0800_0001, 4096, 4096);
+    crate::native::rustcpu_load(&[0x30, 0xBF, 0xFE, 0xE7], 0x0800_0000); // wfi; b .
+    let n = crate::native::rustcpu_run(20000);
+    assert_eq!(n, 1000, "wfi (1) + fast-forward (999) in one slice");
+    let status = crate::process_batch(n);
+    assert_ne!(status & 0x4000_0000, 0, "SysTick pending after the jump");
+}
+
 

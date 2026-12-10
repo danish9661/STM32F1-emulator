@@ -52,6 +52,12 @@ pub trait Peripheral {
     fn write_sized(&mut self, sys: &System, offset: u32, _size: u8, value: u32) {
         self.write(sys, offset, value);
     }
+    /// True when plain `write()` is equivalent to `write_sized(.., 4)` for
+    /// word-aligned register offsets (the bus write fast lane calls `write`
+    /// directly, skipping the sized shim). The default shim forwards to
+    /// `write`, so the default is true; peripherals whose sized path masks
+    /// or merges differently (USB) opt out.
+    fn plain_word_write(&self) -> bool { true }
     fn rx_byte(&mut self, _sys: &System, _byte: u8) {}
     fn rx_pending(&self) -> u32 { 0 }
     /// LIN break reception (also used for TX-break loopback): in LIN mode
@@ -197,6 +203,9 @@ pub struct PeripheralSlot<T> {
     pub start: u32,
     pub end: u32,
     pub tick: bool,
+    /// `plain_word_write()` sampled at registration: the bus write fast
+    /// lane may call `write()` directly for aligned word writes.
+    pub plain_write: bool,
     pub peripheral: T,
 }
 
@@ -786,6 +795,23 @@ impl Peripherals {
         {
             if crate::native::write_tap_enabled() {
                 crate::native::record_write(addr, size, value);
+            }
+            // Word-write fast lane (mirror of the read lane): an aligned
+            // 32-bit register write to a plain-write slot is one virtual
+            // call to `write` — no align/lane handling, no sized shim.
+            // Equivalence is per-slot (`plain_word_write`, sampled at
+            // registration); unaligned/sub-word and byte windows fall
+            // through to the sized lane below unchanged.
+            if size == 4 && (addr & 3) == 0 && Self::is_register(addr) {
+                if let Some(p) = self.bus.borrow().get(addr) {
+                    if p.plain_write {
+                        if addr >= 0x4002_1000 && addr < 0x4002_2000 {
+                            self.update_rcc_enrs(addr - 0x4002_1000, value);
+                        }
+                        p.peripheral.borrow_mut().write(sys, addr - p.start, value);
+                        return;
+                    }
+                }
             }
             let (addr, byte_offset) = if Self::is_register(addr) {
                 Self::align_addr_4(addr)
@@ -1393,6 +1419,59 @@ mod tests {
 
             sys.p.write(sys, alias + 2 * 32, 4, 0);
             assert_eq!(sys.p.read(sys, MAR, 4), 0xAABA_CCDD, "clear bit 16");
+        });
+    }
+
+    /// Write-lane selection: aligned word writes to a plain slot take the
+    /// single-call `write` path; sub-word writes and non-plain slots stay
+    /// on `write_sized` with today's lane semantics.
+    #[test]
+    fn word_writes_take_the_plain_lane() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        struct Rec {
+            plain: bool,
+            writes: Rc<RefCell<Vec<(u32, u32)>>>,
+            sized: Rc<RefCell<Vec<(u32, u8, u32)>>>,
+        }
+        impl crate::peripherals::Peripheral for Rec {
+            fn read(&mut self, _sys: &crate::system::System, _o: u32) -> u32 { 0 }
+            fn write(&mut self, _sys: &crate::system::System, o: u32, v: u32) {
+                self.writes.borrow_mut().push((o, v));
+            }
+            fn write_sized(&mut self, _sys: &crate::system::System, o: u32, s: u8, v: u32) {
+                self.sized.borrow_mut().push((o, s, v));
+            }
+            fn plain_word_write(&self) -> bool { self.plain }
+        }
+        with_sys(|sys| {
+            let pw = Rc::new(RefCell::new(Vec::new()));
+            let ps = Rc::new(RefCell::new(Vec::new()));
+            let sw = Rc::new(RefCell::new(Vec::new()));
+            let ss = Rc::new(RefCell::new(Vec::new()));
+            sys.p.bus.borrow_mut().register(0x4000_8000, 0x4000_8100, false,
+                Box::new(Rec { plain: true, writes: pw.clone(), sized: ps.clone() }));
+            sys.p.bus.borrow_mut().register(0x4000_8100, 0x4000_8200, false,
+                Box::new(Rec { plain: false, writes: sw.clone(), sized: ss.clone() }));
+
+            // Aligned word write on the plain slot: one `write` call.
+            sys.p.write(sys, 0x4000_8004, 4, 0xDEAD_BEEF);
+            assert_eq!(*pw.borrow(), vec![(4, 0xDEAD_BEEF)], "plain word write");
+            assert!(ps.borrow().is_empty(), "sized shim skipped");
+
+            // Aligned sub-word write: still the sized lane, whole value.
+            sys.p.write(sys, 0x4000_8004, 2, 0x1234);
+            assert_eq!(*ps.borrow(), vec![(4, 2, 0x1234)], "sub-word sized");
+            assert_eq!(pw.borrow().len(), 1, "write() not called for sub-word");
+
+            // Unaligned byte write: merged-lane semantics unchanged.
+            sys.p.write(sys, 0x4000_8005, 1, 0x0099);
+            assert_eq!(ps.borrow().last().copied(), Some((4, 1, 0x9900)), "byte-lane merge");
+
+            // Non-plain slot: word writes stay on write_sized.
+            sys.p.write(sys, 0x4000_8104, 4, 0xABCD_EF01);
+            assert_eq!(*ss.borrow(), vec![(4, 4, 0xABCD_EF01)], "non-plain sized");
+            assert!(sw.borrow().is_empty(), "non-plain write() untouched");
         });
     }
 

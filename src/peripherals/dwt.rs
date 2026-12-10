@@ -1,4 +1,4 @@
-use crate::system::{System, INSTRUCTION_COUNT};
+use crate::system::{System, effective_instruction_count};
 use super::Peripheral;
 
 /// Minimal ARM DWT (Data Watchpoint and Trace) cycle counter.
@@ -31,8 +31,13 @@ impl Dwt {
         if name == "DWT" { Some(Box::new(Self::default())) } else { None }
     }
 
+    /// Effective (sub-batch) instruction count: boundary count plus the
+    /// current slice's mirrored progress, so CYCCNT polls
+    /// (`delayMicroseconds`) advance mid-batch. `tick()` runs after
+    /// `process_batch` zeroes the progress and folds the credit in, so
+    /// the delta base stays exact between batches.
     fn count_now() -> u64 {
-        INSTRUCTION_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+        effective_instruction_count()
     }
 
     /// Current cycles per instruction: always 1. The engine retires one

@@ -75,6 +75,9 @@ W(0x900, USBAEP | CNAK); // DIEPCTL0: active, NAK clear
 W(0xB00, USBAEP | CNAK | EPENA); // DOEPCTL0: active + armed
 W(0xB10, (3 << 29) | (1 << 19) | 8); // DOEPTSIZ0: STUPCNT=3, PKTCNT=1, 8B
 ok(otg_inject_setup([0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]) === true, 'SETUP accepted when armed');
+// GRXSTSP is read-only: a word write must not pop the status queue
+// (the write_sized merge used to read it first).
+W(0x020, 0xDEADBEEF);
 // GRXSTSP pops received then completed; GRXSTSR would peek.
 let st = R(0x020);
 eq(st & 0xF, 0, 'SETUP status EP0');

@@ -4,6 +4,44 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] — ADC/TIM observation hardening (hook-contract work)
 
+### Sub-batch VAL/CYCCNT + WFI fast-forward + peripheral write fast lane (leaf inlining reverted on A/B)
+- **Sub-batch progress mirror**: `Cpu::run` mirrors executed count into
+  `BATCH_PROGRESS` per op; SysTick VAL and DWT CYCCNT read the effective
+  count (boundary + progress), so `micros()`/`delayMicroseconds()` polls
+  move mid-batch at per-instruction granularity instead of jumping at
+  batch ends. Zeroed in `process_batch`/`step_batch` as the credit folds
+  into `INSTRUCTION_COUNT`. Pinned A/B vs the previous build (two-module,
+  `taskset` P-core): echo 1.088, coremark 1.048, periph39 1.060, echo
+  E-core 0.990 — the unconditional store measured faster than an
+  every-64 gated variant (0.951 echo) on this box.
+- **WFI fast-forward**: WFI now sleeps in both delivery modes (was a NOP
+  under lazy dispatch, so idle firmware spin-burned). `rustcpu_run`
+  credits the cycles to the next SysTick deadline as executed
+  instructions; the driver's `process_batch` ticks, pends SysTick, and
+  dispatch wakes the core — one slice spans the whole sleep instead of
+  spinning credited-0 slices with time frozen. Deep sleep excluded
+  (SysTick frozen there; RTC/EXTI wakes unchanged).
+- **Peripheral write fast lane**: aligned word writes to plain slots
+  take one virtual call to `write()` (no align/lane handling, no sized
+  shim), mirroring the read lane. Equivalence is per-slot
+  (`plain_word_write`, sampled at registration); USB opts out (its
+  `write_sized` masks to 16 bits). Found and fixed along the way: OTG
+  `write_sized` read-merged aligned word writes, which popped the
+  GRXSTSP status queue on writes to that read-only register.
+- **Leaf-call inlining: implemented, measured, REVERTED.** Differential-
+  proven (BL to validated ≤8-insn leaves incl. tail-branch chains,
+  exact legacy counts, mutation-probe firing) but pinned A/B on its
+  target workload (echo delay loop) was consistently negative across
+  variants/cores: full arithmetic whitelist 0.826, kind-tagged 0.959,
+  narrowed load/return-only 0.85 (P+E cores), vs 0.975–0.979 with the
+  hook off. Reverted per the A/B discipline (same precedent as the
+  CAN-outlining and IRQ-throttle reverts); the analysis is sound on
+  paper, so a future revisit needs a cheaper hook, not more shapes.
+- Gates: test_all 815/815, cargo lib 134 pass (+1 pre-existing gallery
+  NotFound), canary 39/39, coremark 5/5, dfu 51/51, mini_rtos 6/6,
+  emulator_js 3/3, dht_onewire 3/3, otg 120/120, census green, fuzz
+  seeds 1+4 0 divergences. Wasm rebuilt pinned, `pkg/`↔`site/` synced.
+
 ### Delay-loop SUBS/CMP/BCC triple fusion + real SysTick VAL down-counter
 - Ported from the STM32F4 engine asks (items 2+3; item 1 is F4's TB
   translator, which F1 does not have, and item 4 was not in the F1 ask).

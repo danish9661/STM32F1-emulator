@@ -86,6 +86,31 @@ pub fn rustcpu_load(data: &[u8], base: u32) {
     native_mut().mem.load(data, base);
 }
 
+/// WFI fast-forward delta: instructions from the effective count
+/// (boundary count + this slice's progress) to the next SysTick
+/// deadline, or 0 when no tick can wake the core (SysTick disabled, or
+/// deep sleep where SysTick is frozen). A deadline already crossed this
+/// slice (elapsed >= period) needs no jump — the driver's
+/// `process_batch(done)` ticks and pends it normally.
+pub(crate) fn wfi_ff_delta(sys: &crate::system::WasmSystem) -> u64 {
+    if sys.p.in_deep_sleep() {
+        return 0;
+    }
+    let (period, epoch) = {
+        let n = sys.p.nvic.borrow();
+        (n.systick_period, n.last_systick_trigger)
+    };
+    let Some(period) = period.filter(|&p| p > 0) else { return 0; };
+    let period = period as u64;
+    let elapsed = crate::system::effective_instruction_count().saturating_sub(epoch);
+    let rem = elapsed % period;
+    if rem == 0 {
+        if elapsed == 0 { period } else { 0 }
+    } else {
+        period - rem
+    }
+}
+
 /// Run the CPU for up to `slice` instructions. SVC is dispatched inline onto
 /// the real stack (no mirror needed); any other fault stops the run and is
 /// reported via rustcpu_fault(). Returns instructions actually executed
@@ -108,6 +133,7 @@ pub fn rustcpu_run(slice: u32) -> u32 {
         return 0;
     }
     crate::set_intr_masks(emu.cpu.regs.primask, 0);
+    crate::system::batch_progress_store(0);
     let mut done = emu.cpu.run(sys, &mut emu.mem, slice);
     if let Some(f) = emu.cpu.fault.take() {
         if f.op1 & 0xFF00 == 0xDF00 {
@@ -120,6 +146,19 @@ pub fn rustcpu_run(slice: u32) -> u32 {
             done += run_handler_to_return(&mut emu.cpu, &mut emu.mem);
         } else {
             emu.cpu.fault = Some(f);
+        }
+    }
+    // WFI fast-forward: the core halted asleep mid-slice. Credit the
+    // cycles to the next SysTick deadline as executed instructions —
+    // the driver's process_batch(done) folds them into
+    // INSTRUCTION_COUNT, ticks (pending SysTick), and dispatch wakes
+    // the core. Without this a WFI firmware spins JS slices forever
+    // (credited 0, process_batch never called, time frozen).
+    if emu.cpu.sleeping {
+        let delta = wfi_ff_delta(sys);
+        if delta > 0 {
+            done = done.saturating_add(delta as u32);
+            crate::system::batch_progress_store(done);
         }
     }
     done

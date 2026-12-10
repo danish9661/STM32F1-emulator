@@ -476,6 +476,10 @@ impl Cpu {
             // FreeRTOS wedge, before the above discipline existed) was
             // pure overhead: two branches + a store per guest op.
             done += n;
+            // Sub-batch clock progress mirror (one relaxed store per op —
+            // A/B attribution: branch-gated every-64 measured slower than
+            // the unconditional store on this box).
+            crate::system::batch_progress_store(done);
             // Inline interrupt delivery (no JS pump needed): take the next
             // deliverable exception with PRIMASK clear — in thread mode AND
             // in handler mode, where a strictly-higher-priority IRQ preempts
@@ -510,6 +514,10 @@ impl Cpu {
                 }
             }
         }
+        // Final sub-batch progress for however this slice ended (budget,
+        // sleep, fault) — process_batch zeroes it as it folds `done` into
+        // INSTRUCTION_COUNT.
+        crate::system::batch_progress_store(done);
         done
     }
 }

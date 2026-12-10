@@ -101,6 +101,7 @@ pub fn reset_ext_devices() {
 pub fn init() {
     console_error_panic_hook::set_once();
     system::INSTRUCTION_COUNT.store(0, Ordering::Relaxed);
+    system::batch_progress_store(0);
     DBG_IDCODE.store(0x1001_6410, Ordering::Relaxed);
     peripherals::gpio::clear_pin_events();
     peripherals::bootloader::reset();
@@ -132,6 +133,7 @@ pub(crate) fn dbg_idcode() -> u32 {
 pub fn init_svd(svd_xml: &str) {
     console_error_panic_hook::set_once();
     system::INSTRUCTION_COUNT.store(0, Ordering::Relaxed);
+    system::batch_progress_store(0);
     peripherals::gpio::clear_pin_events();
     peripherals::bootloader::reset();
     native::reset();
@@ -203,6 +205,7 @@ pub fn dma_push_periph(addr: u32, data: &[u8]) {
 #[wasm_bindgen]
 pub fn tick() {
     use std::sync::atomic::Ordering;
+    system::batch_progress_store(0);
     system::INSTRUCTION_COUNT.fetch_add(1, Ordering::Relaxed);
     sys().tick();
 }
@@ -213,6 +216,7 @@ pub fn tick() {
 pub fn step(primask: u32, basepri: u32) -> u32 {
     system::INTR_MASK_PRIMASK.store(primask, Ordering::Relaxed);
     system::INTR_MASK_BASEPRI.store(basepri, Ordering::Relaxed);
+    system::batch_progress_store(0);
     system::INSTRUCTION_COUNT.fetch_add(1, Ordering::Relaxed);
     sys().intr.borrow_mut().reset_budget();
     sys().tick();
@@ -231,6 +235,7 @@ pub fn step(primask: u32, basepri: u32) -> u32 {
 #[wasm_bindgen]
 pub fn step_batch(count: u32) -> u32 {
     let sys = sys();
+    system::batch_progress_store(0);
     system::INSTRUCTION_COUNT.fetch_add(count as u64, Ordering::Relaxed);
     sys.intr.borrow_mut().reset_budget();
     sys.tick();
@@ -264,6 +269,7 @@ pub fn instruction_count_now() -> u64 {
 #[wasm_bindgen]
 pub fn process_batch(count: u32) -> u32 {
     let sys = sys();
+    system::batch_progress_store(0);
     system::INSTRUCTION_COUNT.fetch_add(count as u64, Ordering::Relaxed);
     sys.intr.borrow_mut().reset_budget();
     sys.tick();
@@ -878,6 +884,7 @@ pub fn board_nrst() -> u32 {
     let boot = BOOT_PIN_HIGH.load(std::sync::atomic::Ordering::Relaxed);
     // Fresh model state (mirrors init(): counters, pins, bootloader).
     system::INSTRUCTION_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    system::batch_progress_store(0);
     peripherals::gpio::clear_pin_events();
     peripherals::bootloader::reset();
     peripherals::bootloader::set_enabled(boot);

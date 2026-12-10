@@ -43,7 +43,8 @@ impl Bus {
                 "Bus::register ignored empty range 0x{:08x}-0x{:08x}", start, end));
             return;
         }
-        let slot = PeripheralSlot { start, end, tick, peripheral: RefCell::new(p) };
+        let plain_write = p.plain_word_write();
+        let slot = PeripheralSlot { start, end, tick, plain_write, peripheral: RefCell::new(p) };
         self.slots.retain(|s| s.end <= start || s.start >= end);
         self.slots.push(slot);
         self.slots.sort_by_key(|s| s.start);

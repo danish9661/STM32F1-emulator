@@ -1,4 +1,4 @@
-use crate::system::{System, INSTRUCTION_COUNT};
+use crate::system::{System, INSTRUCTION_COUNT, effective_instruction_count};
 use std::sync::atomic::Ordering;
 use super::Peripheral;
 
@@ -32,16 +32,17 @@ impl SysTick {
     /// `delayMicroseconds()`). The reload epoch is the NVIC tick
     /// generator's `last_systick_trigger`, which `maybe_set_systick_intr_pending`
     /// advances by whole periods (phase preserved), so VAL and the
-    /// SysTick IRQ can never disagree about time. Instruction-granular
-    /// like every other clock in the model (observable at batch
-    /// boundaries; deep-sleep freezes tick generation, and the modulo
-    /// keeps VAL's phase correct across a long sleep).
+    /// SysTick IRQ can never disagree about time. Uses the effective
+    /// (sub-batch) instruction count, so guest `micros()` polls move
+    /// within a batch at per-instruction granularity; deep-sleep freezes
+    /// tick generation, and the modulo keeps VAL's phase correct across
+    /// a long sleep.
     fn val_now(&self, sys: &System) -> u32 {
         if self.csr & 1 == 0 || self.rvr == 0 {
             return self.val_frozen;
         }
         let period = self.rvr as u64 + 1;
-        let now = INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        let now = effective_instruction_count();
         let epoch = match sys.p.nvic.try_borrow() {
             Ok(n) => n.last_systick_trigger,
             Err(_) => now,

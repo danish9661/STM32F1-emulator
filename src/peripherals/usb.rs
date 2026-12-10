@@ -607,6 +607,12 @@ impl Peripheral for Usb {
             w
         }
     }
+    /// Registers are 16-bit: `write_sized` masks the value to 16 bits,
+    /// `write` passes it whole to `write_reg` (whose arms mask again, but
+    /// the sized path is the documented word-write semantics) — keep USB
+    /// on the sized lane.
+    fn plain_word_write(&self) -> bool { false }
+
     fn write_sized(&mut self, sys: &System, offset: u32, size: u8, value: u32) {
         if (0x400..0x800).contains(&offset) {
             let base = offset as usize - 0x400;

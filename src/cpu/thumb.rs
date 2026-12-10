@@ -2235,19 +2235,19 @@ pub fn exec16(
                 adv(cpu, pc, 2);
                 return 1;
             }
-            // WFI/WFE: with delivery on, halt until an interrupt is pending
-            // (JS advances virtual time and wakes us). The instruction is
-            // complete at halt, so on wake we resume AFTER it. Without
-            // delivery this is a plain nop (polling path).
+            // WFI/WFE: halt until an interrupt is pending (the driver
+            // fast-forwards virtual time to the wake tick and dispatches;
+            // take_exception clears the sleep on entry). The instruction
+            // is complete at halt, so on wake we resume AFTER it. Applies
+            // in both delivery modes: inline delivery takes the exception
+            // on a later iteration, lazy dispatch via rustcpu_dispatch.
+            // A pending interrupt with PRIMASK clear means no sleep (the
+            // exception is taken on the next run-loop iteration).
             if op == 0xBF30 || op == 0xBF20 {
                 adv(cpu, pc, 2);
-                if cpu.deliver_irqs {
-                    // A pending interrupt with PRIMASK clear means no sleep
-                    // (the exception is taken on the next run-loop iteration).
-                    if !(sys.p.nvic.borrow().has_pending() && cpu.regs.primask == 0) {
-                        cpu.sleeping = true;
-                        crate::system::CPU_SLEEPING.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                if !(sys.p.nvic.borrow().has_pending() && cpu.regs.primask == 0) {
+                    cpu.sleeping = true;
+                    crate::system::CPU_SLEEPING.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 return 1;
             }

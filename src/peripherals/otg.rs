@@ -1300,6 +1300,13 @@ impl Peripheral for OtgFs {
             }
             return;
         }
+        // Aligned word writes go straight through: the merge below would
+        // read the register first, and GRXSTSP reads pop the status queue
+        // (a write to that read-only register must not pop it).
+        if size == 4 && offset % 4 == 0 {
+            self.write(sys, offset, value);
+            return;
+        }
         // 32-bit registers: merge sub-word stores.
         let base = offset & !3;
         let cur = self.read(sys, base);

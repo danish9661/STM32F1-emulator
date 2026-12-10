@@ -23,6 +23,20 @@ pub fn get_ext_devices() -> &'static Mutex<ExtDevices> {
 pub static INSTRUCTION_COUNT: AtomicU64 = AtomicU64::new(0);
 pub fn instruction_count() -> u64 { INSTRUCTION_COUNT.load(Ordering::Relaxed) }
 
+/// Instructions executed so far in the current `rustcpu_run` slice,
+/// mirrored by `Cpu::run` on every op (plus at slice exit). Guest reads
+/// of sub-batch clocks (SysTick VAL, DWT CYCCNT) use
+/// [`effective_instruction_count`] so polls like `micros()` /
+/// `delayMicroseconds()` move mid-batch instead of jumping at its end.
+/// Zero between batches: `process_batch`/`step_batch` clear it before
+/// folding the slice credit into `INSTRUCTION_COUNT`.
+pub static BATCH_PROGRESS: AtomicU32 = AtomicU32::new(0);
+pub fn batch_progress_store(v: u32) { BATCH_PROGRESS.store(v, Ordering::Relaxed); }
+pub fn effective_instruction_count() -> u64 {
+    INSTRUCTION_COUNT.load(Ordering::Relaxed)
+        + BATCH_PROGRESS.load(Ordering::Relaxed) as u64
+}
+
 /// Live WFI/WFE sleep mirror for power-state queries (pwr_mode): set when
 /// the core halts in WFI/WFE, cleared on exception entry and reset. One
 /// relaxed store at three cold sites; the hot loop never touches it.

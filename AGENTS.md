@@ -1061,6 +1061,67 @@ arm-none-eabi-objdump -d tests/arduino_periph_test/build/arduino_periph_test.ino
   emulator_js 3/3 @200M, dht_onewire 3/3. Wasm rebuilt pinned
   (binaryen 132 + path remap, md5 changed) and `pkg/`↔`site/` synced.
 
+### 51. Sub-batch clocks + WFI fast-forward + write fast lane; leaf inlining REVERTED [this sprint]
+- **Sub-batch progress** (`src/system.rs` `BATCH_PROGRESS` +
+  `effective_instruction_count()`, mirrored per op in `Cpu::run`,
+  zeroed by `process_batch`/`step_batch`/`step`/`tick` as the credit
+  folds in): SysTick VAL (§50) and DWT CYCCNT now read effective count,
+  so `micros()` and DWT `delayMicroseconds()` polls move mid-batch at
+  per-op granularity instead of jumping at batch ends. DWT delta bases
+  stay exact (tick() runs after the zero+fold). Pinned two-module A/B
+  vs §50's build: echo **1.088**, coremark 1.048, periph39 1.060 (P-core
+  `taskset -c 3`), echo E-core 0.990. Surprise recorded: the
+  every-64-gated mirror variant measured echo 0.951 pinned — the
+  unconditional store won on this box (layout/JIT interaction; same
+  binary re-measured 1.081→1.088, so it reproduces).
+- **WFI** (`thumb.rs` WFI arm + `native.rs` `wfi_ff_delta`): WFI was a
+  NOP under lazy dispatch (`deliver_irqs=false`), so idle firmware
+  spin-burned full-speed. It now sleeps in both modes (pending +
+  PRIMASK-clear still goes straight to delivery), and `rustcpu_run`
+  credits cycles to the next SysTick deadline as executed — the
+  driver's `process_batch(done+delta)` ticks/pends and dispatch wakes
+  via `take_exception`. Deep sleep excluded (SysTick frozen; RTC/EXTI
+  wake paths unchanged, and a WFI with PRIMASK set still only wakes on
+  dispatch — pre-existing model limit). Proofs:
+  `wfi_run_fast_forwards_to_next_systick` (one slice = 1000 credited
+  for a 1000-cycle sleep) + `systick_val_moves_mid_batch` (guest loop
+  reads VAL mid-slice, elapsed ≈ budget, not 0).
+- **Write fast lane** (`peripherals/mod.rs` `Peripherals::write` +
+  `Peripheral::plain_word_write` (default true) + `PeripheralSlot.plain_write`
+  sampled in `Bus::register`): aligned word register writes to plain
+  slots = one `write()` call (RCC hook + JS tap preserved); USB opts
+  out (sized path masks to 16 bits — `write_reg` masks again, but the
+  sized path stays the documented semantics). Sub-word/un-aligned and
+  byte windows unchanged. Side fix found by the audit: OTG
+  `write_sized` read-merged aligned word writes, popping GRXSTSP on
+  writes to the read-only register — aligned word writes now go direct
+  (pinned in test_otg.mjs). Lane selection pinned by
+  `word_writes_take_the_plain_lane` (plain/sized/un-aligned/non-plain
+  dummies). Perf: inside the shipped bundle's pinned A/B above (writes
+  are not hot in the tracked set; dfu <1% write share).
+- **Leaf-call inlining (item 1 analogue): implemented, proven,
+  REVERTED.** Design that was built+tested then deleted: BL hook →
+  validated ≤8-insn leaf (tail-branch chains followed, contained
+  fetches, LR written only after full validation) executed inline with
+  exact legacy counts (1 BL + chain + body), interlocks mirroring the
+  fused pairs, MPU-off + IT-free gates, FlatMemory result cache for
+  flash targets (load()-invalidated; RAM re-analyzed for SMC),
+  differential suite `leaf_bl_matches_legacy` (yield/HAL_GetTick/
+  chained/arith shapes, bail shapes, 512 randomized bodies, direct
+  exec32 count asserts, mutation-panic firing proof). Pinned A/B on
+  echo (its target workload, delay() calls yield+getCurrentMillis per
+  iteration): full whitelist 0.826, kind-tagged dispatch 0.959,
+  narrowed load/return-only 0.85 on both P- and E-cores, hook-off
+  0.975–0.979. Consistently negative ⇒ reverted whole (code + cache +
+  test), same precedent as CAN outlining / IRQ throttle. Revisit only
+  with a cheaper hook (the per-BL cache lookup + body copy ate the
+  saved dispatches); don't re-add shapes.
+- **Gates**: cargo lib 134 pass (+1 pre-existing gallery NotFound),
+  test_all 815/815, otg 120/120, canary 39/39, coremark 5/5, dfu 51/51,
+  mini_rtos 6/6, emulator_js 3/3, dht_onewire 3/3, census green, fuzz
+  seeds 1+4 0 divergences. Wasm rebuilt pinned (`pkg/`↔`site/` synced;
+  comment-only edits after the final build do not change the binary).
+
 ## Next Phase — Long-term Optimizations
 1. ~~**Replace mem hooks with shared linear memory**~~ — **retired (moot)**: `uc_mem_map_ptr(mem, periph_range)` would remove the JS crossing, but peripheral access was measured at 0.001 accesses/instruction (~0.1% of runtime) — no measurable win available
 2. ~~**DMA + interrupts fully in Rust**~~ — **LANDED**: `rustcpu_dma_pump()` + `rustcpu_dispatch()` run fully in Rust against Rust RAM (zero JS round-trips).
