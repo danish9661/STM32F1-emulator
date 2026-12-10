@@ -45,8 +45,8 @@ Full-system emulation of an STM32F103C8 (Bluepill) microcontroller running real 
 
 ## Current Status (all work below is committed; see git log)
 
-> Last updated: 2026-10-20. The emulator is **feature-complete and stable**:
-> 797 unit tests, 39/39 firmware checks. Floors on a shared i5-13450HX
+> Last updated: 2026-12-10. The emulator is **feature-complete and stable**:
+> 815 unit tests, 39/39 firmware checks. Floors on a shared i5-13450HX
 > (100M windows, CPU time): heaviest firmware (`dfu`) **80.2 MIPS median
 > (80.7 best)**, demo firmwares 87–108, `periph39` ~77, CoreMark ~78–87.
 > Recent work:
@@ -55,7 +55,7 @@ Full-system emulation of an STM32F103C8 (Bluepill) microcontroller running real 
 > gracefully instead of aborting the WASM module), and an audit document
 > (`docs/AUDIT.md`) covering memory, security, overhead and performance.
 ### Test suite: `node tests/test_all.mjs`
-**797/797 unit tests PASS** (GPIO incl. electrical model + pin events, USART, ADC incl. RC sample-and-hold / DAC loopback / external triggers / AWD IRQ, RCC incl. clock decode, SysTick, TIM, IWDG, WWDG EWI, NVIC, CRC, SPI, I2C incl. slave/10-bit/PEC, RTC incl. second/overflow + flags, PWR incl. PVD, FLASH, CAN, DMA, AFIO, EXTI, BKP incl. tamper, DAC, TIM6, RTC Alarm, UART RX, FSMC, SDIO incl. MMC, USB FS + OTG_FS, ITM, SWD/JTAG debug, deep-sleep gating, fault escalation, HD/CL superset).
+**815/815 unit tests PASS** (GPIO incl. electrical model + pin events, USART, ADC incl. RC sample-and-hold / DAC loopback / external triggers / AWD IRQ, RCC incl. clock decode, SysTick incl. VAL down-counter + COUNTFLAG lifecycle, TIM, IWDG, WWDG EWI, NVIC, CRC, SPI, I2C incl. slave/10-bit/PEC, RTC incl. second/overflow + flags, PWR incl. PVD, FLASH, CAN, DMA, AFIO, EXTI, BKP incl. tamper, DAC, TIM6, RTC Alarm, UART RX, FSMC, SDIO incl. MMC, USB FS + OTG_FS, ITM, SWD/JTAG debug, deep-sleep gating, fault escalation, HD/CL superset).
 
 ### Firmware test — `tests/arduino_periph_test/` (24-peripheral Arduino sketch, 39 checks)
 ```
@@ -1006,6 +1006,60 @@ arm-none-eabi-objdump -d tests/arduino_periph_test/build/arduino_periph_test.ino
   3/3, i2c_busy 13/13, browser demos 34/34. (`cargo test --release --lib`
   130/131: `firmware_gallery_native` needs gitignored firmware build
   artifacts and fails at HEAD too.)
+
+### 50. Delay-loop triple fusion + SysTick VAL down-counter (F4-parity asks 2+3) [this sprint]
+- **Scope**: STM32F1 only. The F4 ask list's item 1 (inline leaf helpers
+  in a TB translator) has no F1 counterpart — there is no `tb_xlate.rs`,
+  the interpreter + its superoperators are the whole engine — and item 4
+  (WFI fast-forward) was not in the F1 ask. Items 2+3 applied verbatim.
+- **Triple** (`src/cpu/thumb.rs` `fused_subs_cmp_bcc` + `is_cmp_shape`):
+  SUBS+CMP+Bcc in one dispatch, ahead of the existing pairs in the
+  ARM_SUB_REG / ARM_SUBS_IMM3 / ARM_SUBS_IMM8 / ARM_ALU(sop6) arms;
+  contained `fetch_third` lookahead (sentinel 0 never Bcc-shaped).
+  The real `delay()` tail in every shipped ELF is `1B43 subs r3,r0,r5;
+  42A3 cmp r3,r4; D3xx bcc` — pinned in both directions in phase 0 of
+  the test. No interlock between ops: pure ALU/branch cannot fault,
+  sleep or halt mid-triple (contrast T1/T2 loads/stores); a faulting
+  branch tail credits 2 ops (pc+4 advance, count 0) exactly like the
+  sequential path. SUBS-imm8 had no fusion at all before.
+- **Proof**: `triple_subs_cmp_bcc_matches_legacy`, 6,656 fused-vs-legacy
+  full-state cases (all 4 SUBS forms × both CMP forms × cc 0..13 ×
+  flags; taken pad 0x20002008 / fallthrough pad 0x20002006 asserted per
+  case). Firing proven by a mutation panic probe (test fails instantly
+  with the probe in) — the differential alone cannot distinguish
+  "fused" from "never fires". Census gates green (16-bit 0
+  gaps/0 over-accepts, 32-bit exit 0) and the fuzz canary green
+  (200 cases, seeds 1+4, 0 divergences).
+- **SysTick VAL** (`src/peripherals/systick.rs` rewrite + NVIC
+  `systick_countflag`): was a static register (VAL read 0 forever after
+  the clear write — COUNTFLAG was a writable bit nobody set honestly).
+  Now VAL = `LOAD − ((now − epoch) mod (LOAD+1))` off the NVIC tick
+  epoch (`last_systick_trigger`, phase-preserved by `maybe_set`), period
+  LOAD+1 (was LOAD; tick generator stores `rvr+1` at the enable edge),
+  frozen at the disable edge while ENABLE=0, VAL write reloads + clears
+  COUNTFLAG + restarts phase/debt (old behavior preserved), CSR reads
+  merge COUNTFLAG and clear it. Batch-boundary observability caveat is
+  the same as every instruction-delta clock; the modulo keeps VAL phase
+  correct after multi-period batches and deep sleeps.
+  STM32duino `micros()` (`(LOAD+1) − VAL`, verified in the installed
+  core's `clock.c`) and VAL-polling `delayMicroseconds()` are the
+  consumers; the DHT probe's DWT path is unaffected (test_dht_onewire
+  3/3 still green). Reads/writes use `try_borrow` on the NVIC (a panic
+  in a wasm peripheral read aborts the module).
+- **Perf**: two-module A/B (old wasm extracted from git HEAD vs new):
+  echo 0.998 then 0.967, coremark 1.010, periph 0.988 twice — inside
+  the box's ±3% run-to-run variance (pair-level swings reached 0.74).
+  Kept on differential proof + analysis (one dispatch/scaffold/fetch
+  replaced by one contained flash read per delay iteration), the T1/T2
+  precedent; revert trigger if a quiet-box A/B reads ≤0 consistently.
+- **Gates**: test_all **815/815** (+18 SysTick VAL asserts: disabled-0,
+  LOAD-at-enable, countdown, wrap+reload, COUNTFLAG set/read-clear/
+  write-clear, multi-period modulo, freeze-while-disabled),
+  `cargo test --release --lib` 131 pass + 1 pre-existing
+  `firmware_gallery_native` NotFound (gitignored artifacts, fails at
+  HEAD too), canary 39/39, coremark 5/5, dfu 51/51, mini_rtos 6/6,
+  emulator_js 3/3 @200M, dht_onewire 3/3. Wasm rebuilt pinned
+  (binaryen 132 + path remap, md5 changed) and `pkg/`↔`site/` synced.
 
 ## Next Phase — Long-term Optimizations
 1. ~~**Replace mem hooks with shared linear memory**~~ — **retired (moot)**: `uc_mem_map_ptr(mem, periph_range)` would remove the JS crossing, but peripheral access was measured at 0.001 accesses/instruction (~0.1% of runtime) — no measurable win available

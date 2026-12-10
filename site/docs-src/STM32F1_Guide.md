@@ -951,8 +951,8 @@ phase-preserving `last_trigger+=ticks*period`, `debt=ticks-1` (or
 `ticks` if already pending) cap 16; `systick_take`: `debt--` +
 re-pend (exactly-once per return — whole-debt drains coalesced and
 lost ticks before the fix). SysTick regs: CSR `0x00` (ENABLE/
-TICKINT/CLKSOURCE/COUNTFLAG), RVR `0x04`, CVR `0x08` (write clears +
-re-anchors), CALIB `0x0C=0`. Constants: NMI −14/HARD −13/MEM −12/BUS
+TICKINT/CLKSOURCE/COUNTFLAG — COUNTFLAG read-to-clear, set at zero-cross), RVR `0x04`, CVR `0x08` (live down-counter `LOAD−elapsed mod (LOAD+1)`
+off the NVIC epoch, frozen while disabled; write reloads + clears COUNTFLAG), CALIB `0x0C=0`. Constants: NMI −14/HARD −13/MEM −12/BUS
 −11/USAGE −10/SVC −5/PENDSV −2/SYSTICK −1.
 
 SCB window `0xE000ED00–0xEDFF`: CPUID `0x00` (`0x411CC230`),

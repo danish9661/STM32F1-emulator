@@ -743,6 +743,46 @@ assert_eq(has_pending_interrupt(), false, 'SysTick no pending after disable');
 for (let i = 0; i < 1500; i++) tick();
 assert_eq(has_pending_interrupt(), false, 'SysTick still no pending (disabled)');
 
+// VAL is a real down-counter: LOAD - (instructions since the last reload),
+// period LOAD+1 — the formula STM32duino micros() uses ((LOAD+1)-VAL).
+reset();
+periph_write(STK + 0x04, 4, 999); // LOAD=999, period 1000
+periph_write(STK + 0x08, 4, 0);   // VAL clear while disabled
+assert_eq(periph_read(STK + 0x08, 4), 0, 'SysTick VAL reads 0 after clear while disabled');
+periph_write(STK + 0x00, 4, 0x07); // enable: counter reloads from LOAD
+assert_eq(periph_read(STK + 0x08, 4), 999, 'SysTick VAL starts at LOAD on enable');
+step_batch(250);
+assert_eq(periph_read(STK + 0x08, 4), 749, 'SysTick VAL = LOAD - elapsed');
+assert_eq(periph_read(STK + 0x00, 4) & (1 << 16), 0, 'SysTick COUNTFLAG clear before wrap');
+step_batch(750); // exactly one period -> tick + reload
+assert_eq(periph_read(STK + 0x08, 4), 999, 'SysTick VAL reloads after one period');
+assert_eq(has_pending_interrupt(), true, 'SysTick IRQ pending at wrap');
+assert_eq(periph_read(STK + 0x00, 4) & (1 << 16), 1 << 16, 'SysTick COUNTFLAG set at wrap');
+assert_eq(periph_read(STK + 0x00, 4) & (1 << 16), 0, 'SysTick COUNTFLAG cleared by CSR read');
+assert_eq(get_next_pending_interrupt(), -1, 'SysTick consume wrap IRQ');
+clear_current_interrupt();
+step_batch(1);
+assert_eq(periph_read(STK + 0x08, 4), 998, 'SysTick VAL decrements per instruction');
+// Core micros() formula (tms-VAL): reads e+1 because VAL has already
+// decremented this cycle (at 72MHz scale the +1 cycle truncates away).
+assert_eq((999 + 1) - periph_read(STK + 0x08, 4), 2, 'micros sub-ms formula (LOAD+1)-VAL');
+step_batch(2500); // two periods + 501 in one batch: phase is modulo, not snapped
+assert_eq(periph_read(STK + 0x08, 4), 498, 'SysTick VAL modulo multi-period batch');
+assert_eq(get_next_pending_interrupt(), -1, 'SysTick consume multi-period IRQ');
+clear_current_interrupt();
+// VAL write while enabled: reloads immediately and clears COUNTFLAG
+// (still set from the multi-period wrap — no CSR read since).
+periph_write(STK + 0x08, 4, 0);
+assert_eq(periph_read(STK + 0x08, 4), 999, 'SysTick VAL write reloads counter');
+assert_eq(periph_read(STK + 0x00, 4) & (1 << 16), 0, 'SysTick VAL write clears COUNTFLAG');
+// Disable freezes VAL (silicon holds the value with ENABLE=0).
+step_batch(123);
+assert_eq(periph_read(STK + 0x08, 4), 876, 'SysTick VAL before disable');
+periph_write(STK + 0x00, 4, 0);
+step_batch(5000);
+assert_eq(periph_read(STK + 0x08, 4), 876, 'SysTick VAL frozen while disabled');
+assert_eq(has_pending_interrupt(), false, 'SysTick no pending while frozen');
+
 // ============================================================
 // DWT cycle counter (wait-state aware)
 // ============================================================

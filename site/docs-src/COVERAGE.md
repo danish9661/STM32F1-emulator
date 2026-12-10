@@ -36,7 +36,7 @@ SPI3, GPIOE-G) are harmless supersets, marked *(S)* below.
 | FLASH | 0x40022000 | Full | Unlock/program/erase, option bytes, status |
 | CRC | 0x40023000 | Full | |
 | FSMC | 0xA0000000 | Full (S) | 7 banks, MBKEN/WREN, all widths, NAND row+column Hamming ECC (ECCR2/3, single-bit locatable, ECCPS-gated depth) |
-| NVIC / STK / SCB | 0xE000Exxx | Full | Priority dispatch, SysTick debt, SHPR/SHCSR, faults, deep sleep |
+| NVIC / STK / SCB | 0xE000Exxx | Full | Priority dispatch, SysTick debt + VAL down-counter (LOAD+1 period, COUNTFLAG read-to-clear), SHPR/SHCSR, faults, deep sleep |
 | SCB_ACTRL | 0xE000E008 | Full | RW store (DISMCYCINT/DISFOLD mask 0x7, reset 0); no timing effect — cycle counts are instruction-exact by construction |
 | NVIC_STIR | 0xE000EF00 | Full | Software-triggered IRQs (WO, INTID 9 bits, routed to pending) |
 | ITM_STIM | 0xE0000000 | Full | Stimulus port 0 printf bytes as `ItmByte` events (TER+TCR gated); ports 1–31 / ATB / timestamps out of scope |

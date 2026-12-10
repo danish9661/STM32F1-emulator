@@ -640,6 +640,7 @@ impl Peripherals {
         let mut nvic = self.nvic.borrow_mut();
         nvic.last_systick_trigger = now;
         nvic.systick_debt = 0;
+        nvic.systick_countflag = false;
     }
 
     /// PWM duty (0-100) of a timer channel, 0 if the address is not a timer.

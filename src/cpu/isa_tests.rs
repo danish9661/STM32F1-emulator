@@ -1890,6 +1890,95 @@ fn triple_lit_cbz_lit_matches_legacy() {
     assert!(n == 8192);
 }
 
+// ---- Triple differential (SUBS, CMP, Bcc): delay()/countdown loop tail ----
+// Shape: STM32duino delay() is `subs r3,r0,r5; cmp r3,r4; bcc` (1B43/42A3).
+// The triple must match legacy sequential execution in both branch
+// directions (taken parks at the second b-self pad 0x20002008, untaken
+// falls through to the first pad 0x20002006), across all four SUBS forms,
+// both CMP forms and every valid Bcc condition.
+fn op_subsr(rd: usize, rs: usize, rn: usize) -> u16 {
+    0x1A00 | (((rn & 7) as u16) << 6) | (((rs & 7) as u16) << 3) | ((rd & 7) as u16)
+}
+fn op_subs8(rd: usize, imm8: u32) -> u16 {
+    0x3800 | (((rd & 7) as u16) << 8) | ((imm8 & 0xFF) as u16)
+}
+fn op_subsalu(rd: usize, rs: usize) -> u16 {
+    0x4000 | (6u16 << 6) | (((rs & 7) as u16) << 3) | ((rd & 7) as u16)
+}
+
+#[test]
+fn triple_subs_cmp_bcc_matches_legacy() {
+    let _held = crate::test_util::lock();
+    crate::init();
+    let sys = crate::sys();
+    let mut n = 0u32;
+    let mut taken = 0;
+    let mut untaken = 0;
+    // Phase 0: the exact delay() encodings, both directions pinned.
+    // subs r3,r0,r5 (1000-900=100 < 200 -> taken) / (1200-900=300 -> not).
+    for &(r0, want_taken) in &[(1000u32, true), (1200, false)] {
+        let (a, b) = run_triple_both(sys, 0x1B43, 0x42A3, op_bcc(3, 0),
+            &[(0, r0), (5, 900), (4, 200)], 0, 0xD200);
+        assert!(snap_eq(&a, &b), "delay-shape triple diverges");
+        if want_taken {
+            assert_eq!(a.regs[15] & !1, 0x20002008, "delay-shape must take the branch");
+            taken += 1;
+        } else {
+            assert_eq!(a.regs[15] & !1, 0x20002006, "delay-shape must fall through");
+            untaken += 1;
+        }
+        n += 1;
+    }
+    // Phase 1: SUBS-reg x CMP-reg register cube (o2 compares the subs
+    // result, like delay()) x a condition subset incl. unsigned branches.
+    for rd in 0..8 { for rs in 0..8 { for rn in 0..8 {
+        for &cc in &[0u32, 1, 2, 3, 8, 13] {
+            let (a, b) = run_triple_both(sys, op_subsr(rd, rs, rn), op_cmpr(rd, rs),
+                op_bcc(cc, 0), &[], 0, 0xD210 + (n & 0xFFFF));
+            assert!(snap_eq(&a, &b), "subs-cmp-bcc diverges: rd={} rs={} rn={} cc={}", rd, rs, rn, cc);
+            match a.regs[15] & !1 {
+                0x20002008 => taken += 1,
+                0x20002006 => untaken += 1,
+                other => assert!(false, "unexpected landing pc {:08x}", other),
+            }
+            n += 1;
+        }
+    } } }
+    // Phase 2: every o1 form x every o2 form x every valid cc (0..=13;
+    // 14/15 are the SVC/UDF traps the shape probe excludes) x flags,
+    // operands PRNG-sampled per case.
+    for form in 0..4u32 { for cmpform in 0..2u32 { for cc in 0..14u32 {
+        for &flags in &[0u32, 0xF0000000] { for _sample in 0..16u32 {
+            let mut s = 0x1234_5678u32.wrapping_add(n.wrapping_mul(2654435761));
+            let r1 = (xorshift(&mut s) % 8) as usize;
+            let r2 = (xorshift(&mut s) % 8) as usize;
+            let r3 = (xorshift(&mut s) % 8) as usize;
+            let r4 = (xorshift(&mut s) % 8) as usize;
+            let r5 = (xorshift(&mut s) % 8) as usize;
+            let im3 = xorshift(&mut s) % 8;
+            let imm8 = xorshift(&mut s) % 256;
+            let imm8b = xorshift(&mut s) % 256;
+            let op1 = match form {
+                0 => op_subsr(r1, r2, r3),
+                1 => op_subsi(r1, r2, im3),
+                2 => op_subs8(r1, imm8),
+                _ => op_subsalu(r1, r2),
+            };
+            let op2 = if cmpform == 0 { op_cmpr(r4, r5) } else { op_cmp(r4, imm8b) };
+            let (a, b) = run_triple_both(sys, op1, op2, op_bcc(cc, 0), &[], flags, 0xD300 + (n & 0xFFFF));
+            assert!(snap_eq(&a, &b), "subs-cmp-bcc diverges: form={} cmpform={} cc={}", form, cmpform, cc);
+            match a.regs[15] & !1 {
+                0x20002008 => taken += 1,
+                0x20002006 => untaken += 1,
+                other => assert!(false, "unexpected landing pc {:08x}", other),
+            }
+            n += 1;
+        } }
+    } } }
+    assert!(taken > 100 && untaken > 100, "must exercise both branch directions");
+    assert!(n == 2 + 3072 + 3584, "case count drifted: {}", n);
+}
+
 
 
 

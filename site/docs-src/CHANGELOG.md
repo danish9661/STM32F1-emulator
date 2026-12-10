@@ -4,6 +4,46 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] — ADC/TIM observation hardening (hook-contract work)
 
+### Delay-loop SUBS/CMP/BCC triple fusion + real SysTick VAL down-counter
+- Ported from the STM32F4 engine asks (items 2+3; item 1 is F4's TB
+  translator, which F1 does not have, and item 4 was not in the F1 ask).
+  `delay()`'s tail on every shipped firmware is `subs r3,r0,r5; cmp r3,r4;
+  bcc` (1B43/42A3) — the first two ops were pair-fused, the branch was a
+  separate dispatch.
+- New `fused_subs_cmp_bcc` triple retires SUBS+CMP+Bcc in one dispatch
+  for all four SUBS forms (reg T1, imm3, imm8, ALU-reg) × both CMP forms
+  (reg/imm) × any valid Bcc, checked ahead of the existing pairs in each
+  SUBS arm (contained `fetch_third` lookahead, sentinel-safe). Pure
+  ALU/branch ops cannot fault/halt between ops, so no interlock is
+  needed (unlike the load/store triples T1/T2); a faulting branch tail
+  (bad EXC_RETURN reshape) credits the two completed ops like the
+  sequential path. Differential proof: `triple_subs_cmp_bcc_matches_legacy`
+  (6,656 fused-vs-legacy full-state cases incl. the exact delay()
+  encodings pinned in both directions; firing proven by a mutation
+  panic probe).
+- SysTick VAL was a static register (read back 0 forever after a clear) —
+  `micros()` sub-ms resolution and VAL-polling `delayMicroseconds()`
+  could not work. VAL is now a down-counter:
+  `LOAD − (instructions since last reload) mod (LOAD+1)` off the NVIC
+  tick epoch (phase-preserving, so VAL and the IRQ agree by
+  construction), period LOAD+1 (was LOAD — the 1-cycle-per-ms error is
+  gone), frozen while ENABLE=0, any VAL write reloads + clears
+  COUNTFLAG; CSR COUNTFLAG (bit 16) is now real NVIC-owned state
+  (set at zero-cross, read-to-clear) instead of a writable bit. Like
+  every instruction-delta clock it is observable at batch boundaries.
+- Perf: two-module alternating A/B medians sit inside today's box
+  variance (echo 0.998/0.967 across two runs, coremark 1.010, periph
+  0.988 ×2) — kept on differential proof + the analytical argument (one
+  dispatch + scaffold + fetch replaced by one contained flash read),
+  same precedent as triples T1/T2; revert trigger stands if a quiet-box
+  A/B ever shows ≤0 consistently.
+- Gates: `tests/test_all.mjs` 815/815 (+18 SysTick VAL/COUNTFLAG
+  asserts), cargo lib 131 pass (+1 pre-existing `firmware_gallery_native`
+  NotFound on gitignored artifacts, fails at HEAD too), canary 39/39,
+  coremark 5/5, dfu 51/51, mini_rtos 6/6, emulator_js 3/3, DHT one-wire
+  3/3, census gates green, fuzz canary 200/seed1+4 0 divergences.
+  Wasm rebuilt with the pinned toolchain and `site/` synced.
+
 ### Peripheral reads: single-dispatch word fast path (+15.5% periph39)
 - A word-aligned 32-bit peripheral register read — the access every polling
   firmware makes in its innermost loop — went through two virtual calls

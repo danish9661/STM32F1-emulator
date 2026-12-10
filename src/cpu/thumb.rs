@@ -348,6 +348,13 @@ fn is_bcc_shape(o2: u32) -> bool {
     (o2 & 0xF000) == 0xD000 && (o2 & 0xFF00) != 0xDF00 && (o2 & 0xFF00) != 0xDE00
 }
 
+/// CMP-shape probes for fused (SUBS, CMP, Bcc) triples: CMP-reg is the ALU
+/// arm with sop == 10; CMP-imm is the 0x2800 range. Both set flags only.
+#[inline(always)]
+fn is_cmp_shape(o2: u32) -> bool {
+    ((o2 & 0xFC00) == 0x4000 && ((o2 >> 6) & 0xF) == 10) || (o2 & 0xF800) == 0x2800
+}
+
 /// CBZ/CBNZ-shape probe for fused branch-tails (T1/T2 triples): the CBZ
 /// range contains no traps (DF00/DE00 mask to 0xD1/0xD0, never 0xB1),
 /// so unlike Bcc no DF00/DE00 exclusion is needed.
@@ -590,6 +597,70 @@ fn fused_cmp_bcc(
     cpu.it_suppress = false; // mirror CMP arm (no-op under the it_n gate)
     sub_flags(cpu, rr(cpu, rn, pc), o1 & 0xFF, 1);
     fused_bcc_tail(cpu, sys, mem, o2, pc)
+}
+
+/// Fused (SUBS, CMP, Bcc) triple — the delay()/countdown loop tail
+/// (STM32duino `delay()`: `subs r3,r0,r5; cmp r3,r4; bcc` back to the
+/// yield/getCurrentMillis calls). The two existing pairs
+/// (SUBS+CMP here, CMP+Bcc below) each retire with the branch as its own
+/// dispatch; the triple retires all three in one. Bodies are verbatim
+/// from their arms, sequential order preserved (o2's flags decide o3).
+/// Callers guarantee it_n == 0 and shapes: o1 is SUBS-reg T1 (0x1A00),
+/// SUBS-imm3 (0x1E00), SUBS-imm8 (0x3800) or ALU SUBS-reg (sop 6);
+/// o2 is CMP-reg (sop 10) or CMP-imm (0x2800); o3 is Bcc (never SVC/UDF).
+/// No interlock is needed between ops: all three are pure ALU/branch —
+/// none can fault, sleep or halt (compare T1/T2, whose loads/stores can).
+fn fused_subs_cmp_bcc(
+    cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, o1: u32, o2: u32, o3: u32, pc: u32,
+) -> u32 {
+    // o1: flag-setting SUBS (result written back, flags from the subtract).
+    if (o1 & 0xFE00) == 0x1A00 {
+        let (rd, rs, rn) = ((o1 & 7) as usize, ((o1 >> 3) & 7) as usize, ((o1 >> 6) & 7) as usize);
+        let r = sub_flags(cpu, rr(cpu, rs, pc), rr(cpu, rn, pc), 1);
+        cpu.regs.r[rd] = r;
+    } else if (o1 & 0xFE00) == 0x1E00 {
+        let (rd, rn) = ((o1 & 7) as usize, ((o1 >> 3) & 7) as usize);
+        let r = sub_flags(cpu, rr(cpu, rn, pc), (o1 >> 6) & 7, 1);
+        cpu.regs.r[rd] = r;
+    } else if (o1 & 0xF800) == 0x3800 {
+        let rd = ((o1 >> 8) & 7) as usize;
+        let r = sub_flags(cpu, rr(cpu, rd, pc), o1 & 0xFF, 1);
+        cpu.regs.r[rd] = r;
+    } else {
+        // ALU SUBS-reg (sop 6): in-place, carry-in subtract.
+        let (rd, rs) = ((o1 & 7) as usize, ((o1 >> 3) & 7) as usize);
+        let r = sub_flags(cpu, rr(cpu, rd, pc), rr(cpu, rs, pc), carry(cpu));
+        cpu.regs.r[rd] = r;
+    }
+    // o2: CMP (flags only; CMP arms always update flags).
+    cpu.it_suppress = false;
+    let pc2 = pc.wrapping_add(2);
+    if (o2 & 0xF800) == 0x2800 {
+        let rn2 = ((o2 >> 8) & 7) as usize;
+        sub_flags(cpu, rr(cpu, rn2, pc2), o2 & 0xFF, 1);
+    } else {
+        let (rs2, rd2) = (((o2 >> 3) & 7) as usize, (o2 & 7) as usize);
+        sub_flags(cpu, rr(cpu, rd2, pc2), rr(cpu, rs2, pc2), 1);
+    }
+    // o3: Bcc at pc+4 decides on o2's flags exactly like the Bcc arm.
+    let pc3 = pc.wrapping_add(4);
+    let cc = (o3 >> 8) & 0xF;
+    let imm = sx(((o3 & 0xFF) << 1) as u32, 9);
+    if cond_ok(cpu, cc) {
+        let b = branch(cpu, sys, mem, (pc3.wrapping_add(4).wrapping_add(imm)) | 1, pc3, o3 as u16, 0, 2);
+        if b == 0 {
+            // The branch itself stopped (bad EXC_RETURN reshape): o1+o2
+            // retired like the sequential path, o3 did not.
+            if cpu.fault.is_none() {
+                cpu.fault = Some(super::CpuFault { pc: pc3, op1: o3 as u16, op2: 0, len: 2 });
+            }
+            adv(cpu, pc, 4);
+            return 0;
+        }
+        return 3;
+    }
+    adv(cpu, pc, 6);
+    3
 }
 
 /// Inter-op stop check for fused pairs (v1 AND v2): op1 may have faulted
@@ -1671,6 +1742,13 @@ pub fn exec16(
             if cpu.it_n == 0 && ((o >> 6) & 0xF) == 10 && is_bcc_shape(q) && fusion_live() {
                 return fused_cmpr_bcc(cpu, sys, mem, o, q, pc);
             }
+            // Triple (ALU-SUBS, CMP, Bcc): in-place subtract feeding a loop test.
+            if cpu.it_n == 0 && ((o >> 6) & 0xF) == 6 && is_cmp_shape(q) {
+                let r = mem.fetch_third(pc);
+                if is_bcc_shape(r as u32) && fusion_live() {
+                    return fused_subs_cmp_bcc(cpu, sys, mem, o, q, r as u32, pc);
+                }
+            }
             let sop = (o >> 6) & 0xF;
             let (rs, rd) = (((o >> 3) & 7) as usize, (o & 7) as usize);
             let a = rr(cpu, rd, pc);
@@ -1792,6 +1870,15 @@ pub fn exec16(
             return 1;
         },
         ARM_SUB_REG => {
+            // Triple (SUBS-reg, CMP, Bcc) subsumes the pair below: the
+            // delay() loop tail. o3 comes from a contained fetch
+            // (sentinel 0 is never a Bcc shape).
+            if cpu.it_n == 0 && is_cmp_shape(q) {
+                let r = mem.fetch_third(pc);
+                if is_bcc_shape(r as u32) && fusion_live() {
+                    return fused_subs_cmp_bcc(cpu, sys, mem, o, q, r as u32, pc);
+                }
+            }
             // Fused (SUBreg, CMP-reg): compute-then-compare idiom (delay loops).
             if cpu.it_n == 0 && (q & 0xFC00) == 0x4000 && ((q >> 6) & 0xF) == 10 && fusion_live() {
                 return fused_sub_cmp(cpu, sys, mem, o, q, pc);
@@ -2091,6 +2178,13 @@ pub fn exec16(
             return 1;
         },
         ARM_SUBS_IMM3 => {
+            // Triple (SUBS-imm3, CMP, Bcc) subsumes the pair below.
+            if cpu.it_n == 0 && is_cmp_shape(q) {
+                let r = mem.fetch_third(pc);
+                if is_bcc_shape(r as u32) && fusion_live() {
+                    return fused_subs_cmp_bcc(cpu, sys, mem, o, q, r as u32, pc);
+                }
+            }
             // v2 fusion: SUBS-imm loop-decrement + CMP-imm test idiom.
             if cpu.it_n == 0 && (q & 0xF800) == 0x2800 && fusion_live() {
                 return fused_subsi_cmp(cpu, sys, mem, o, q, pc);
@@ -2109,6 +2203,14 @@ pub fn exec16(
             return 1;
         },
         ARM_SUBS_IMM8 => {
+            // Triple (SUBS-imm8, CMP, Bcc): the in-place countdown tail
+            // (`subs r0,#1; cmp r0,#0; bne`). No pair existed for imm8.
+            if cpu.it_n == 0 && is_cmp_shape(q) {
+                let r = mem.fetch_third(pc);
+                if is_bcc_shape(r as u32) && fusion_live() {
+                    return fused_subs_cmp_bcc(cpu, sys, mem, o, q, r as u32, pc);
+                }
+            }
             let rd = ((o >> 8) & 7) as usize;
             let r = sub_flags(cpu, rr(cpu, rd, pc), o & 0xFF, 1);
             cpu.regs.r[rd] = r;

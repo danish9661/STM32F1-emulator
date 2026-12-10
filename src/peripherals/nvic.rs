@@ -22,6 +22,9 @@ pub struct Nvic {
     pub systick_period: Option<u32>,
     pub last_systick_trigger: u64,
     pub systick_debt: u32,
+    /// SysTick COUNTFLAG (CSR bit 16): set when the counter passes zero,
+    /// cleared by a CSR read or a VAL write (silicon read-to-clear).
+    pub systick_countflag: bool,
     pending: u128,
     enable: [u32; REG_WORDS],
     pending_reg: [u32; REG_WORDS],
@@ -41,6 +44,7 @@ impl Default for Nvic {
             systick_period: None,
             last_systick_trigger: 0,
             systick_debt: 0,
+            systick_countflag: false,
             pending: 0,
             enable: [0; REG_WORDS],
             pending_reg: [0; REG_WORDS],
@@ -281,6 +285,9 @@ impl Nvic {
                 // snapping to now, or the overshoot (up to a batch) is lost
                 // every tick (28% slow millis at 50K batches, 10% at 20K).
                 self.last_systick_trigger += ticks as u64 * systick_period.max(1) as u64;
+                // Counter passed zero: COUNTFLAG sticks until a CSR read
+                // or a VAL write clears it (SysTick peripheral owns both).
+                self.systick_countflag = true;
                 // The pending SysTick IRQ (set below) delivers the FIRST tick;
                 // debt holds only the REMAINING ticks, which systick_take()
                 // re-pends one per delivery. Adding `ticks` wholesale double-
