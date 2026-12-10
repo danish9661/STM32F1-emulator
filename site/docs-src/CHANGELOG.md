@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] — ADC/TIM observation hardening (hook-contract work)
 
+### Browser pace control: 1× = real time (selector: ½×/1×/2×/4×/full)
+- The demo page ran unpaced (80ms of stepping per frame, ~1.1–1.5× real
+  time depending on host). A speed selector now paces emulation to the
+  modelled core clock — queried live (`rccSysclkHz`, since firmware
+  raises HSI→PLL during boot) — with 1× (real time) the default:
+  budget accrues by wall-clock elapsed × rate, carry capped at ¼s worth
+  (a slow host degrades to max speed instead of spiralling debt; the
+  80ms host-time cap per frame is unchanged). Both loops pace: the
+  worker (`site/worker.js`, sleeps until the next budget chunk accrues)
+  and the main-thread fallback (`runLoop`).
+- 2×/4× set the same budget at 2×/4× the clock (144M/288M instr/s at
+  72MHz — host permitting, else best-effort at max speed); Full speed
+  is the old unpaced behavior. Bare-metal firmware at HSI 8MHz paces
+  at 8M instr/s — 1× tracks the firmware's actual clock, not a fixed
+  72MIPS.
+- Proof: `speed selector paces at real-time 1x` browser test (measured
+  instruction rate in a 35–115M band at 1× on the 72MHz echo firmware;
+  2× never slower). Full demo suite 35/35 at the new default (29s).
+
 ### Sub-batch VAL/CYCCNT + WFI fast-forward + peripheral write fast lane (leaf inlining reverted on A/B)
 - **Sub-batch progress mirror**: `Cpu::run` mirrors executed count into
   `BATCH_PROGRESS` per op; SysTick VAL and DWT CYCCNT read the effective

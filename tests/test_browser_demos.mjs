@@ -136,4 +136,30 @@ test.describe('New demo presets', () => {
       (n) => (document.querySelector('#terminal')?.innerText || '').includes(n),
       'I2C host read: 48 69', { timeout: 120000 });
   });
+  test('speed selector paces at real-time 1x (72MHz) and 2x is no slower', async ({ page }) => {
+    page.on('console', msg => { if (msg.type() === 'error') console.log('BROWSER ERR:', msg.text()); });
+    await page.goto('http://localhost:8765/');
+    // echo = STM32duino firmware at 72MHz PLL (blink.bin is bare-metal
+    // HSI 8MHz — pacing correctly tracks whichever clock is modelled).
+    await page.selectOption('#presetSelect', 'echo');
+    await page.click('#loadPresetBtn');
+    await page.selectOption('#speedSel', '1');
+    await page.click('#runBtn');
+    const readInst = () => page.$eval('#instCount', el => parseInt((el.textContent || '').replace(/[^0-9]/g, ''), 10));
+    await page.waitForTimeout(1500); // boot + PLL settle (sysclk 8MHz -> 72MHz)
+    const measure = async () => {
+      const i0 = await readInst(); const t0 = Date.now();
+      await page.waitForTimeout(2000);
+      const i1 = await readInst();
+      return (i1 - i0) / ((Date.now() - t0) / 1000);
+    };
+    const rate1 = await measure();
+    // 1x target = 72M instr/s; band absorbs display throttle + host jitter.
+    expect(rate1).toBeGreaterThan(35e6);
+    expect(rate1).toBeLessThan(115e6);
+    await page.selectOption('#speedSel', '2');
+    await page.waitForTimeout(700);
+    const rate2 = await measure();
+    expect(rate2).toBeGreaterThanOrEqual(rate1 * 0.95);
+  });
 });

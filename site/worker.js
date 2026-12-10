@@ -23,6 +23,13 @@ _initEmu();
 let emu = null;
 let running = false;
 let runSteps = 0;
+// Pace control (mirrors the page selector): 1 = real time at the modelled
+// core clock (queried live — firmware raises HSI->PLL during boot),
+// 0 = full speed unpaced. Budget accrues by wall-clock elapsed × rate,
+// carry capped at ¼s worth; when the budget is spent the loop sleeps
+// until the next chunk accrues instead of busy-stepping.
+let paceMult = 1;
+let paceCarry = 0, paceLast = 0, paceLastInst = 0;
 let totalInstBase = 0;
 let autoBytes = [];
 let uartAddr = 0; // USART base for uartRx (0 = default USART1)
@@ -99,9 +106,15 @@ async function handleMessage(e) {
       }
       break;
     }
+    case 'speed': {
+      paceMult = msg.mult || 0;
+      paceCarry = 0; paceLast = 0;
+      break;
+    }
     case 'run': {
       if (!emu || running) return;
       running = true;
+      paceCarry = 0; paceLast = 0; paceLastInst = 0;
       // allow main thread to send uart/gpio while running
       loop();
       break;
@@ -234,6 +247,18 @@ function loop() {
   const t0 = performance.now();
   let lastResult = null;
   let stepsThisFrame = 0;
+  // Pace budget owed by wall-clock elapsed (see paceMult above).
+  let rate = 0, budget = Infinity;
+  if (paceMult > 0) {
+    let hz = 72000000;
+    try { hz = emu.rccSysclkHz() || hz; } catch {}
+    rate = hz * paceMult;
+    const dt = (t0 - (paceLast || t0)) / 1000;
+    paceLast = t0;
+    paceCarry = Math.min(paceCarry + dt * rate, rate * 0.25);
+    budget = paceCarry;
+  }
+  const inst0 = paceLastInst;
   try {
     do {
       lastResult = emu.step(20000);
@@ -252,11 +277,15 @@ function loop() {
         } catch {}
       }
       if (lastResult.stopped) { running = false; break; }
-    } while (performance.now() - t0 < 80);
+    } while (performance.now() - t0 < 80 && (rate === 0 || lastResult.instCount - inst0 < budget));
   } catch (err) {
     running = false;
     post('error', { message: err.message || String(err) });
     return;
+  }
+  if (lastResult) {
+    if (rate > 0) paceCarry = Math.max(0, budget - (lastResult.instCount - inst0));
+    paceLastInst = lastResult.instCount;
   }
 
   const regs = emu.getRegisters();
@@ -381,6 +410,13 @@ function loop() {
     return;
   }
   // Always yield via macrotask so control messages (stop/uartRx/
-  // gpioSetInput) interleave with emulation while running.
-  setTimeout(loop, 0);
+  // gpioSetInput) interleave with emulation while running. Paced mode:
+  // sleep until ~20ms worth of budget has accrued (loop cadence stays
+  // UI-friendly instead of busy-spinning at budget exhaustion).
+  let delayMs = 0;
+  if (rate > 0) {
+    const want = rate * 0.02;
+    if (paceCarry < want) delayMs = Math.min(100, Math.max(0, (want - paceCarry) / rate * 1000));
+  }
+  setTimeout(loop, delayMs);
 }

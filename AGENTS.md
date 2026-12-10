@@ -1122,6 +1122,23 @@ arm-none-eabi-objdump -d tests/arduino_periph_test/build/arduino_periph_test.ino
   seeds 1+4 0 divergences. Wasm rebuilt pinned (`pkg/`↔`site/` synced;
   comment-only edits after the final build do not change the binary).
 
+### 52. Browser pace control: 1× real-time default (site only, no wasm change) [this sprint]
+- **Selector** (`#speedSel` in `site/index.html`: ½×/1×/2×/4×/Full,
+  default 1×): budget = wall-elapsed × (live `rccSysclkHz` × mult),
+  carry capped at ¼s of rate (slow hosts degrade to max speed, no debt
+  spiral), 80ms host-time cap per frame unchanged. Sysclk is queried
+  live because firmware raises HSI→PLL during boot; bare-metal
+  firmwares at HSI pace at 8MIPS (measured: blink.bin 8.45MIPS at 1× —
+  correct for its clock). Main-thread `runLoop` and `site/worker.js`
+  pace identically; the selector posts `{type:'speed'}` to the worker
+  and both reset carry on Run.
+- **Proof**: new `speed selector paces at real-time 1x` test in
+  `test_browser_demos.mjs` (echo firmware @72MHz: measured rate in
+  35–115M band at 1×, 2× never slower). Full demo suite **35/35 in 29s**
+  at the new default (needles are early outputs with 120s timeouts;
+  `test_browser_speed.mjs` drives the facade directly and is
+  unaffected).
+
 ## Next Phase — Long-term Optimizations
 1. ~~**Replace mem hooks with shared linear memory**~~ — **retired (moot)**: `uc_mem_map_ptr(mem, periph_range)` would remove the JS crossing, but peripheral access was measured at 0.001 accesses/instruction (~0.1% of runtime) — no measurable win available
 2. ~~**DMA + interrupts fully in Rust**~~ — **LANDED**: `rustcpu_dma_pump()` + `rustcpu_dispatch()` run fully in Rust against Rust RAM (zero JS round-trips).

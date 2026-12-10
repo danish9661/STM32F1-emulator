@@ -160,6 +160,13 @@
                 <button id="runBtn" disabled>▶ Run</button>
                 <button id="stopBtn" class="danger" disabled>Stop</button>
                 <button id="resetBtn" disabled title="NRST press (model reset + CPU/RAM reloaded, counters zeroed)">Reset ⏻</button>
+                <select id="speedSel" title="Emulation pace: 1x = real time at the modelled core clock (72 MHz at PLL), 2x/4x faster than real time, Full = unpaced (host speed)">
+                    <option value="1" selected>1× real-time</option>
+                    <option value="2">2× real-time</option>
+                    <option value="4">4× real-time</option>
+                    <option value="0.5">½× real-time</option>
+                    <option value="0">Full speed</option>
+                </select>
             </div>
             <div class="toolbar" id="boardBtnRow" hidden>
                 <button id="nrstBtn" title="NRST press: full model reset, counters to zero (BOOT0 selects flash vs bootloader)">NRST ⏻</button>
@@ -284,6 +291,18 @@ let uiFrame = 0;
 // but the (expensive) visual layer is rendered only every UI_THROTTLE frames (~6fps).
 // Stepping is never starved by rendering; this keeps browser MIPS high without a worker.
 const UI_THROTTLE = 10;
+// Pace control: 1x = real time at the modelled core clock (1 instr = 1 cycle;
+// sysclk queried live since firmware raises HSI->PLL during boot). 0 = full
+// speed (unpaced, the pre-selector behavior). The worker path paces itself
+// (site/worker.js, same default); this state drives the main-thread fallback.
+let paceMult = 1;
+let paceCarry = 0, paceLastTs = 0;
+function paceRate() {
+    if (!paceMult) return 0;
+    let hz = 72000000;
+    try { hz = emu?.rccSysclkHz?.() || hz; } catch {}
+    return hz * paceMult;
+}
 
 // Worker — off-main-thread emulation (biggest browser win, ~2×)
 // Falls back to main-thread runLoop if Worker/module not supported.
@@ -1317,10 +1336,24 @@ function runLoop() {
     const t0 = performance.now();
     try {
         let result;
+        // Pace budget for this frame (instructions of emulated time owed
+        // by wall-clock elapsed × rate, carry capped at ¼s worth so a
+        // slow host degrades to max-speed instead of spiralling debt).
+        const rate = paceRate();
+        let paceTarget = Infinity;
+        if (rate > 0) {
+            const now = performance.now();
+            const dt = (now - (paceLastTs || now)) / 1000;
+            paceLastTs = now;
+            paceCarry = Math.min(paceCarry + dt * rate, rate * 0.25);
+            paceTarget = paceCarry;
+        }
+        const inst0 = lastTotalInst;
         do {
             result = emu.step(20000);
             runSteps++;
-        } while (!result.stopped && performance.now() - t0 < 80);
+        } while (!result.stopped && performance.now() - t0 < 80 && result.instCount - inst0 < paceTarget);
+        if (rate > 0) paceCarry = Math.max(0, paceTarget - (result.instCount - inst0));
         if (autopilot) {
             if (autoBytes.length && emu.rxPending() === 0) {
                 const b = autoBytes.shift();
@@ -1882,7 +1915,15 @@ $('mapInput').addEventListener('change', async (e) => {
     e.target.value = '';
 });
 
+$('speedSel')?.addEventListener('change', (e) => {
+    paceMult = parseFloat(e.target.value) || 0;
+    paceCarry = 0; paceLastTs = 0;
+    if (useWorker && worker) worker.postMessage({ type: 'speed', mult: paceMult });
+    log(`Speed: ${paceMult ? paceMult + '× real-time' : 'full speed (unpaced)'}`, 't-in');
+});
+
 $('runBtn').addEventListener('click', () => {
+    paceCarry = 0; paceLastTs = 0;
     if (useWorker) {
         if (!worker || !workerReady) return;
         running = true;
