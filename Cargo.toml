@@ -9,6 +9,8 @@ authors = ["danish9661"]
 keywords = ["stm32", "bluepill", "embedded", "emulator", "wasm"]
 categories = ["emulators", "hardware-support", "wasm"]
 
+[workspace]
+
 [lib]
 # rlib alongside cdylib so `cargo test` can link the crate and unit-test the
 # pure-Rust logic (bus decoding, byte-lane merges, DMA absorb buffer) natively.

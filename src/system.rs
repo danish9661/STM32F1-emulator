@@ -111,7 +111,7 @@ pub fn set_dma_intr_info(stream_idx: usize, irq: i32, flags: u8) {
 #[derive(Debug, Clone)]
 pub enum VmEvent {
     SpiTransfer { channel: u8, tx: Vec<u8>, rx: Vec<u8> },
-    I2cStart { channel: u8, addr: u8 },
+    I2cStart { channel: u8, addr: u8, read: bool },
     I2cWrite { channel: u8, byte: u8 },
     I2cRead { channel: u8 },
     I2cStop { channel: u8 },

@@ -366,7 +366,7 @@ export function dma_take_absorbed(offset, len) {
  * Drain virtual-peripheral transaction events as a flat i32 array.
  * Encoding (discriminant first):
  *   1 SpiTransfer  [1, channel, txLen, rxLen, tx bytes..., rx bytes...]
- *   2 I2cStart     [2, channel, addr]
+ *   2 I2cStart     [2, channel, addr, read]
  *   3 I2cWrite     [3, channel, byte]
  *   4 I2cRead      [4, channel]
  *   5 I2cStop      [5, channel]

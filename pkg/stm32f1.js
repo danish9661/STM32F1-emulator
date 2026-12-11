@@ -166,7 +166,7 @@ export class I2C {
      */
     clearRx() { this._mcu._emu.i2cClearRx(this.ch); }
     /** @internal */
-    _start(addr) { if (this.onStart) this.onStart(addr); }
+    _start(addr, read) { if (this.onStart) this.onStart(addr, read); }
     /** @internal */
     _write(byte) { if (this.onWrite) this.onWrite(byte); }
     /** @internal */
@@ -382,9 +382,9 @@ export class STM32F1 {
                 const tx = []; for (let k = 0; k < txLen; k++) tx.push(flat[i++] & 0xFF);
                 const rx = []; for (let k = 0; k < rxLen; k++) rx.push(flat[i++] & 0xFF);
                 const s = this.spi[ch]; if (s) s._transfer(tx, rx);
-            } else if (type === 2) { // I2cStart [channel, addr]
-                const ch = flat[i++]; const addr = flat[i++];
-                const bus = this.i2c[ch]; if (bus) bus._start(addr);
+            } else if (type === 2) { // I2cStart [channel, addr, read]
+                const ch = flat[i++]; const addr = flat[i++]; const rd = flat[i++];
+                const bus = this.i2c[ch]; if (bus) bus._start(addr, rd === 1);
             } else if (type === 3) { // I2cWrite [channel, byte]
                 const ch = flat[i++]; const byte = flat[i++];
                 const bus = this.i2c[ch]; if (bus) bus._write(byte);
