@@ -199,6 +199,16 @@ pub fn rustcpu_dispatch() -> u32 {
     crate::system::INTR_MASK_PRIMASK.store(emu.cpu.regs.primask, std::sync::atomic::Ordering::Relaxed);
     let mut n = 0u32;
     loop {
+        // I2C START break landed during the previous handler (the SB
+        // ISR itself writes the address byte): stop dispatching here so
+        // the facade drains the I2cStart event and the host injects RX
+        // before the ADDR/RXNE ISRs run. process_batch already ran
+        // before this dispatch, so its deferral bit cannot see breaks
+        // that fire mid-dispatch — this guard is the dispatch-side half.
+        // Pending IRQs stay pending; next dispatch resumes them.
+        if crate::system::take_i2c_start_break_hit() || crate::system::take_i2c_start_break() {
+            return n;
+        }
         let irq = crate::interrupts::intr_next();
         if irq <= -100 {
             return n;
