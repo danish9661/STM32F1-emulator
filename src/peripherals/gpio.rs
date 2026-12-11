@@ -521,7 +521,29 @@ impl Peripheral for Gpio {
                 // when the driven level actually changes.
                 Self::iter_port_reg_changes(old, new, 4, |pin, _| {
                     if self.pin_is_output(pin) {
-                        gpio.write_port(sys, self.port, pin, ((self.odr >> pin) & 1) != 0, !self.pin_is_af(pin));
+                        let lvl = ((self.odr >> pin) & 1) != 0;
+                        // Input->output transition with ODR pre-set to the
+                        // shadow level (OneWire-style WRITE_LOW-then-MODE_OUTPUT):
+                        // the pin level changes electrically (input/pull-up ->
+                        // driven) but write_port sees no shadow change and
+                        // records nothing. Emit the edge when the previous
+                        // electrical level (input side) differs from the new
+                        // driven level; write_port records the shadow-change
+                        // case itself, so only record here when it won't.
+                        let prev_cfg = (old >> (pin * 4)) & 0xF;
+                        let prev_mode = prev_cfg & 0x3;
+                        let prev_cnf = (prev_cfg >> 2) & 0x3;
+                        let shadow = ((gpio.output_states[self.port as usize] >> pin) & 1) != 0;
+                        if prev_mode == 0 && !self.pin_is_af(pin) && shadow == lvl {
+                            let prev_level = match prev_cnf {
+                                2 => gpio.read_pin_option(sys, self.port, pin).unwrap_or(lvl),
+                                _ => gpio.read_pin_option(sys, self.port, pin).unwrap_or(false),
+                            };
+                            if prev_level != lvl {
+                                record_pin_event(self.port, pin, lvl);
+                            }
+                        }
+                        gpio.write_port(sys, self.port, pin, lvl, !self.pin_is_af(pin));
                     }
                 });
             }
@@ -534,7 +556,21 @@ impl Peripheral for Gpio {
                 Self::iter_port_reg_changes(old, new, 4, |pin, _| {
                     let pin = pin + 8;
                     if self.pin_is_output(pin) {
-                        gpio.write_port(sys, self.port, pin, ((self.odr >> pin) & 1) != 0, !self.pin_is_af(pin));
+                        let lvl = ((self.odr >> pin) & 1) != 0;
+                        let prev_cfg = (old >> ((pin - 8) * 4)) & 0xF;
+                        let prev_mode = prev_cfg & 0x3;
+                        let prev_cnf = (prev_cfg >> 2) & 0x3;
+                        let shadow = ((gpio.output_states[self.port as usize] >> pin) & 1) != 0;
+                        if prev_mode == 0 && !self.pin_is_af(pin) && shadow == lvl {
+                            let prev_level = match prev_cnf {
+                                2 => gpio.read_pin_option(sys, self.port, pin).unwrap_or(lvl),
+                                _ => gpio.read_pin_option(sys, self.port, pin).unwrap_or(false),
+                            };
+                            if prev_level != lvl {
+                                record_pin_event(self.port, pin, lvl);
+                            }
+                        }
+                        gpio.write_port(sys, self.port, pin, lvl, !self.pin_is_af(pin));
                     }
                 });
             }
