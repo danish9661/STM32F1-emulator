@@ -67,12 +67,27 @@ pub struct I2c {
     /// present until the emulator is re-created. An address that was never
     /// registered still NACKs, preserving bus-scan/AF semantics.
     virtual_addr: Option<u8>,
-    /// The byte currently held in DR came from the inject queue (address
-    /// preload or pipeline reload). The STOP-tail DR read returns it instead
-    /// of double-consuming the queue (RM0008 N=1 + HAL last-bytes drain),
+    /// The byte currently held in DR came from the inject queue (pipeline
+    /// reload). The STOP-tail DR read returns it instead of
+    /// double-consuming the queue (RM0008 N=1 + HAL last-bytes drain),
     /// and an unread held byte is returned to the queue front on START/STOP
     /// so back-to-back transfers preserve FIFO order.
     rx_hold_queued: bool,
+    /// Address-phase RX preload deferred to the first DR read. The
+    /// address-phase write used to consume a queue/device byte into DR
+    /// immediately — before a reactive JS host could answer the
+    /// I2cStart event (the CPU batch-break drains events only AFTER the
+    /// DR-write handler ran the preload), so bare reads (STOP, then
+    /// requestFrom with no pointer write to pre-stage from) returned the
+    /// stale preload (0xFF empty-queue / ACK-sink device byte) as byte 0
+    /// and shifted the real stream by one. Deferring lets the host's
+    /// post-START injection win byte 0; the device model is consulted at
+    /// first-read time (its pointer was set during the write phase).
+    rx_preload_pending: bool,
+    /// Device index captured at the address phase for the deferred
+    /// preload fallback (STOP clears `active_device` before the tail
+    /// read; the fallback must still reach the addressed device).
+    rx_preload_device: Option<usize>,
     /// SMBus packet-error-code accumulator (CRC-8/SMBus, poly 0x07, init 0).
     /// Covers address+R/W + data bytes while PECEN (CR1.5) is set; readable
     /// via PECR. SMBALERT pin (CR1.13/SMBALERT) is register-only (no pin).
@@ -86,6 +101,7 @@ impl Default for I2c {
             cr1: 0, cr2: 0, oar1: 0, oar2: 0, sr1: 0, sr2: 0, ccr: 0, trise: 0, dr: 0,
             state: I2cState::Idle, sr1_addr_flag: false, stopf_armed: false,
             virtual_claim: false, rx_hold_queued: false,
+            rx_preload_pending: false, rx_preload_device: None,
             virtual_addr: None,
             irq_ev: 0, irq_er: 0,
             dma_channel_tx: 0, dma_channel_rx: 0,
@@ -126,6 +142,7 @@ impl I2c {
         self.sr1_addr_flag = false;
         self.stopf_armed = false;
         self.virtual_claim = false; self.rx_hold_queued = false;
+        self.rx_preload_pending = false; self.rx_preload_device = None;
         self.pec = 0;
     }
 
@@ -158,6 +175,17 @@ impl I2c {
         if self.cr2 & (1 << 11) != 0 {
             let ch = self.resolve_dma_channel(sys, false);
             if ch != 0 { sys.p.dma_request(sys, ch as u32); }
+        }
+    }
+
+    /// Deferred-preload fallback byte: the addressed device's next byte
+    /// (read at first-DR-read time so write-phase pointer state is
+    /// settled), or released-SDA 0xFF for a virtual claim with no device.
+    fn preload_fallback(&mut self, sys: &System) -> u8 {
+        let idx = self.rx_preload_device.or(self.active_device);
+        match idx {
+            Some(i) => self.devices[i].device.borrow_mut().read(sys, ()) as u8,
+            None => 0xFF,
         }
     }
 
@@ -343,23 +371,69 @@ impl I2c {
                 // released-SDA 0xFF for a dry virtual claim) is the fallback.
                 if self.active_device.is_some() || self.virtual_claim {
                     let ch = self.i2c_channel();
-                    let qb = sys.i2c_take_rx(ch);
-                    self.rx_hold_queued = qb.is_some();
-                    let byte = match qb {
-                        Some(b) => b,
-                        None => match self.active_device {
-                            Some(idx) => self.devices[idx].device.borrow_mut().read(sys, ()) as u8,
-                            None => 0xFF,
-                        },
-                    };
-                    self.rx_reload(sys, byte);
+                    if self.rx_preload_pending {
+                        // First read of the transfer: byte 0 materializes
+                        // NOW (see rx_preload_pending docs) — a host byte
+                        // injected after the address phase wins over the
+                        // device fallback. Then stage byte 1 via the
+                        // normal reload (one I2cRead event, as before).
+                        self.rx_preload_pending = false;
+                        let byte0 = match sys.i2c_take_rx(ch) {
+                            Some(b) => b,
+                            None => self.preload_fallback(sys),
+                        };
+                        self.rx_preload_device = None;
+                        v = byte0 as u32;
+                        let qb = sys.i2c_take_rx(ch);
+                        self.rx_hold_queued = qb.is_some();
+                        let next = match qb {
+                            Some(b) => b,
+                            None => self.preload_fallback(sys),
+                        };
+                        self.rx_reload(sys, next);
+                    } else {
+                        let qb = sys.i2c_take_rx(ch);
+                        self.rx_hold_queued = qb.is_some();
+                        let byte = match qb {
+                            Some(b) => b,
+                            None => match self.active_device {
+                                Some(idx) => self.devices[idx].device.borrow_mut().read(sys, ()) as u8,
+                                None => 0xFF,
+                            },
+                        };
+                        self.rx_reload(sys, byte);
+                    }
                 }
                 } else if rxne_pending && matches!(self.state, I2cState::Idle) {
                     // Master-RX STOP tail: the STOP handler already went Idle
                     // with a byte held in RXNE (RM0008 N=1, or the HAL N>2
                     // last-bytes drain which reads twice after STOP with no
                     // further bus clocks).
-                    if self.rx_hold_queued {
+                    if self.rx_preload_pending {
+                        // STOP beat the first DR read (N=1): byte 0
+                        // materializes here — queued host bytes injected
+                        // after the address phase win, else the addressed
+                        // device fallback (captured index; STOP cleared
+                        // active_device). Re-arm RXNE from the queue for
+                        // drain-style extra reads.
+                        self.rx_preload_pending = false;
+                        let ch = self.i2c_channel();
+                        let byte0 = match sys.i2c_take_rx(ch) {
+                            Some(b) => b,
+                            None => self.preload_fallback(sys),
+                        };
+                        self.rx_preload_device = None;
+                        v = byte0 as u32;
+                        self.dr = byte0 as u32;
+                        sys.push_event(crate::system::VmEvent::I2cRead { channel: ch });
+                        if let Some(nb) = sys.i2c_take_rx(ch) {
+                            self.dr = nb as u32;
+                            self.sr1 |= 1 << 6; // RXNE
+                            self.rx_hold_queued = true;
+                        } else {
+                            self.rx_hold_queued = false;
+                        }
+                    } else if self.rx_hold_queued {
                         // The held byte came from the queue (address preload
                         // or pipeline reload): it IS the received byte, so
                         // return it instead of double-consuming the queue.
@@ -434,7 +508,13 @@ impl I2c {
                         // for a single byte, which then drains via RXNE).
                         let ack = self.cr1 & (1 << 10) != 0;
                         let served = self.active_device.is_some() || self.virtual_claim;
-                        if ack && served && sys.i2c_rx_len(self.i2c_channel()) <= 3 {
+                        // Deferred preload: byte 0 is still queued at this
+                        // point, so discount it to keep the historical
+                        // <=3 tail-arming point (preload used to consume
+                        // it during the address phase).
+                        let qlen = sys.i2c_rx_len(self.i2c_channel());
+                        let qlen = if self.rx_preload_pending { qlen.saturating_sub(1) } else { qlen };
+                        if ack && served && qlen <= 3 {
                             self.sr1 |= 1 << 2; // BTF
                         } else {
                             self.sr1 &= !(1 << 2);
@@ -543,6 +623,10 @@ impl Peripheral for I2c {
                         sys.i2c_push_front_rx(self.i2c_channel(), self.dr as u8);
                         self.rx_hold_queued = false;
                     }
+                    // A fresh START abandons any unconsumed deferred
+                    // preload (its byte was never taken from the queue).
+                    self.rx_preload_pending = false;
+                    self.rx_preload_device = None;
                     self.virtual_claim = false;
                     self.state = I2cState::StartSent;
                     self.sr1 = 1; // SB
@@ -637,13 +721,13 @@ impl Peripheral for I2c {
                                 self.pec_feed(value as u8);
                             }
                             if is_read {
-                                let ch = self.i2c_channel();
-                                let qb = sys.i2c_take_rx(ch);
-                                self.rx_hold_queued = qb.is_some();
-                                let byte = qb.unwrap_or_else(|| {
-                                    self.devices[idx].device.borrow_mut().read(sys, ()) as u8
-                                });
-                                self.dr = byte as u32;
+                                // Deferred preload: do NOT consume queue/
+                                // device here — a reactive JS host answers
+                                // the I2cStart event after this write (batch
+                                // break) and must win byte 0 at first read.
+                                self.rx_preload_pending = true;
+                                self.rx_preload_device = Some(idx);
+                                self.rx_hold_queued = false;
                             }
                             self.state = I2cState::AddrSent { is_read };
                         } else {
@@ -675,9 +759,11 @@ impl Peripheral for I2c {
                                     self.pec_feed(value as u8);
                                 }
                                 if is_read {
-                                    let qb = sys.i2c_take_rx(ch);
-                                    self.rx_hold_queued = qb.is_some();
-                                    self.dr = qb.unwrap_or(0xFF) as u32;
+                                    // Deferred preload (see device arm).
+                                    self.rx_preload_pending = true;
+                                    self.rx_preload_device = None;
+                                    self.rx_hold_queued = false;
+                                    self.dr = 0xFF;
                                 }
                                 self.state = I2cState::AddrSent { is_read };
                             } else {
@@ -713,6 +799,8 @@ impl Peripheral for I2c {
                         }
                         // DR now carries a TX byte: any held RX byte is gone.
                         self.rx_hold_queued = false;
+                        self.rx_preload_pending = false;
+                        self.rx_preload_device = None;
                         if self.pec_enabled() && !self.pec_xfer() {
                             self.pec_feed(value as u8);
                         }
