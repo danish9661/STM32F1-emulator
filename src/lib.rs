@@ -260,6 +260,11 @@ pub fn instruction_count_now() -> u64 {
 /// Returns:
 ///   0x8000_0000  = watchdog reset requested (stop the run)
 ///   0x4000_0000  = at least one IRQ pending (dispatch via intr_next loop)
+///   0x2000_0000  = batch ended at an I2C START break — the JS facade
+///                  must drain the I2cStart event (and let the host
+///                  inject RX) BEFORE dispatching IRQs this batch, or
+///                  the guest's ADDR/RXNE ISRs read DR ahead of the
+///                  injection. Deferred dispatch lands next batch.
 ///   0            = nothing pending
 /// The pending probe is EXACTLY equivalent to the first intr_next() call
 /// (same INTR_MASK statics + same find_highest_pending), minus the pop —
@@ -273,15 +278,20 @@ pub fn process_batch(count: u32) -> u32 {
     system::INSTRUCTION_COUNT.fetch_add(count as u64, Ordering::Relaxed);
     sys.intr.borrow_mut().reset_budget();
     sys.tick();
+    // I2C START break hit this batch (CPU loop break, or the request was
+    // still pending when the budget ended right after the address
+    // write). Consume both flags here so the deferral fires exactly once.
+    let start_break = system::take_i2c_start_break_hit() || system::take_i2c_start_break();
+    let break_bit = if start_break { 0x2000_0000 } else { 0 };
     if is_watchdog_reset_requested() {
-        return 0x8000_0000;
+        return 0x8000_0000 | break_bit;
     }
     let primask = system::INTR_MASK_PRIMASK.load(Ordering::Relaxed);
     let basepri = system::INTR_MASK_BASEPRI.load(Ordering::Relaxed);
     if sys.p.nvic.borrow().has_pending_masked(primask, basepri) {
-        0x4000_0000
+        0x4000_0000 | break_bit
     } else {
-        0
+        break_bit
     }
 }
 

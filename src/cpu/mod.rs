@@ -427,6 +427,7 @@ impl Cpu {
             // One atomic swap + branch on the cold path (only set at
             // address-phase writes, transaction-rate).
             if crate::system::take_i2c_start_break() {
+                crate::system::note_i2c_start_break_hit();
                 break;
             }
             let pc = self.regs.r[15] & !1;

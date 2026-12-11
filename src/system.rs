@@ -39,6 +39,24 @@ pub fn take_i2c_start_break() -> bool {
     I2C_START_BREAK.swap(false, Ordering::Relaxed)
 }
 
+/// Set when the CPU loop actually breaks for a pending start-break (or
+/// when `process_batch` finds the request still pending at a budget
+/// boundary). `process_batch` reports it in status bit 0x2000_0000 so
+/// JS defers IRQ dispatch for that batch: dispatching inside the same
+/// `step()` would run the guest's ADDR/RXNE ISRs — which read DR —
+/// before the facade drains the I2cStart event and the host injects
+/// RX bytes. The batch break alone is not enough; the drain must also
+/// land before dispatch.
+pub static I2C_START_BREAK_HIT: AtomicBool = AtomicBool::new(false);
+
+pub fn note_i2c_start_break_hit() {
+    I2C_START_BREAK_HIT.store(true, Ordering::Relaxed);
+}
+
+pub fn take_i2c_start_break_hit() -> bool {
+    I2C_START_BREAK_HIT.swap(false, Ordering::Relaxed)
+}
+
 /// Instructions executed so far in the current `rustcpu_run` slice,
 /// mirrored by `Cpu::run` on every op (plus at slice exit). Guest reads
 /// of sub-batch clocks (SysTick VAL, DWT CYCCNT) use
