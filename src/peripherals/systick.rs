@@ -35,8 +35,18 @@ impl SysTick {
     /// SysTick IRQ can never disagree about time. Uses the effective
     /// (sub-batch) instruction count, so guest `micros()` polls move
     /// within a batch at per-instruction granularity; deep-sleep freezes
-    /// tick generation, and the modulo keeps VAL's phase correct across
-    /// a long sleep.
+    /// tick generation.
+    ///
+    /// Elapsed is CLAMPED to `period - 1`, not moduloed: the tick
+    /// generator (and therefore `uwTick` in the guest handler) only
+    /// advances at batch-boundary tick processing, so a modulo VAL
+    /// wraps ahead of `uwTick` mid-batch and STM32duino `micros()`
+    /// (`uwTick*1000 + (LOAD+1-VAL)*1000/(LOAD+1)`) goes BACKWARD by
+    /// up to a period at every wrap — which instantly times out
+    /// `pulseIn()`'s unsigned elapsed checks. Clamped, VAL stalls at
+    /// 0 until the tick lands, then resumes: micros() stalls but
+    /// never decreases. (Phase after multi-period batches is still
+    /// exact: the epoch advances by whole periods at tick time.)
     fn val_now(&self, sys: &System) -> u32 {
         if self.csr & 1 == 0 || self.rvr == 0 {
             return self.val_frozen;
@@ -47,7 +57,7 @@ impl SysTick {
             Ok(n) => n.last_systick_trigger,
             Err(_) => now,
         };
-        let e = now.saturating_sub(epoch) % period;
+        let e = now.saturating_sub(epoch).min(period - 1);
         self.rvr - e as u32
     }
 }
