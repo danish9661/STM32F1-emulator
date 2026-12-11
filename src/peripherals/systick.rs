@@ -47,6 +47,11 @@ impl SysTick {
     /// 0 until the tick lands, then resumes: micros() stalls but
     /// never decreases. (Phase after multi-period batches is still
     /// exact: the epoch advances by whole periods at tick time.)
+    ///
+    /// The clamp applies only to system-tick periods (>= 1000 cycles):
+    /// firmware also reprograms SysTick as a bit clock (NeoPixel
+    /// LOAD=89 at 72MHz, polling VAL wraps per bit) — there VAL must
+    /// wrap freely, and no `uwTick` consumer reads it mid-reprogram.
     fn val_now(&self, sys: &System) -> u32 {
         if self.csr & 1 == 0 || self.rvr == 0 {
             return self.val_frozen;
@@ -57,7 +62,8 @@ impl SysTick {
             Ok(n) => n.last_systick_trigger,
             Err(_) => now,
         };
-        let e = now.saturating_sub(epoch).min(period - 1);
+        let elapsed = now.saturating_sub(epoch);
+        let e = if period >= 1000 { elapsed.min(period - 1) } else { elapsed % period };
         self.rvr - e as u32
     }
 }
