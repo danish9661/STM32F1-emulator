@@ -422,6 +422,13 @@ impl Cpu {
             if crate::system::debug_halted() {
                 break;
             }
+            // I2C START batch break: let the JS runner answer the
+            // I2cStart event (inject RX) before the guest reads DR.
+            // One atomic swap + branch on the cold path (only set at
+            // address-phase writes, transaction-rate).
+            if crate::system::take_i2c_start_break() {
+                break;
+            }
             let pc = self.regs.r[15] & !1;
 
             // MPU execute-never (no-op unless enabled): fault loudly instead

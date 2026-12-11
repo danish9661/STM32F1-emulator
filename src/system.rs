@@ -23,6 +23,22 @@ pub fn get_ext_devices() -> &'static Mutex<ExtDevices> {
 pub static INSTRUCTION_COUNT: AtomicU64 = AtomicU64::new(0);
 pub fn instruction_count() -> u64 { INSTRUCTION_COUNT.load(Ordering::Relaxed) }
 
+/// Set when an I2C START (address phase) is generated; the CPU run loop
+/// breaks the batch at the next op boundary so the JS runner can answer
+/// the I2cStart event (inject RX bytes) before the guest's first DR
+/// read. Without the break, bare reads (no pointer write to pre-stage
+/// from) consume the attached device's preload byte mid-batch and the
+/// JS model bytes always land one transaction late.
+pub static I2C_START_BREAK: AtomicBool = AtomicBool::new(false);
+
+pub fn request_i2c_start_break() {
+    I2C_START_BREAK.store(true, Ordering::Relaxed);
+}
+
+pub fn take_i2c_start_break() -> bool {
+    I2C_START_BREAK.swap(false, Ordering::Relaxed)
+}
+
 /// Instructions executed so far in the current `rustcpu_run` slice,
 /// mirrored by `Cpu::run` on every op (plus at slice exit). Guest reads
 /// of sub-batch clocks (SysTick VAL, DWT CYCCNT) use

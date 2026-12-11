@@ -612,6 +612,7 @@ impl Peripheral for I2c {
                         let addr = ((value >> 1) & 0x7F) as u8;
                         let is_read = (value & 1) != 0;
                         sys.push_event(crate::system::VmEvent::I2cStart { channel: self.i2c_channel(), addr, read: is_read });
+                        crate::system::request_i2c_start_break();
                         let found = self.devices.iter().position(|d| d.address == addr);
 
                         if addr == 0 && found.is_none() && self.engc() {
