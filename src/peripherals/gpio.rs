@@ -45,7 +45,12 @@ fn record_pin_event(port: u8, pin: u8, level: bool) {
     ev.push(port as u32);
     ev.push(pin as u32);
     ev.push(level as u32);
-    ev.push(crate::system::instruction_count() as u32);
+    // Sub-batch stamp: INSTRUCTION_COUNT only advances at batch ends,
+    // which quantizes every edge in a batch to the batch-start count
+    // (all edges stamped identically — µs decoders like WS2812 see
+    // zero-width bits). effective_instruction_count() includes the
+    // per-op BATCH_PROGRESS mirror, so stamps are per-edge exact.
+    ev.push(crate::system::effective_instruction_count() as u32);
 }
 
 #[derive(Clone, Copy)]
