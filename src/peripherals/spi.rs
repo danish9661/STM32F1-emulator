@@ -29,6 +29,10 @@ pub struct Spi {
     /// Last driven NSS-output level (master, SSOE). Idle high; only
     /// transitions emit pin events.
     nss_level: bool,
+    /// RX byte not yet taken from the MISO queue at DR-write time (JS
+    /// host answers per-byte after the batch break). Resolved at the
+    /// guest's DR read: queued host byte wins over the stale latch.
+    rx_inject_pending: bool,
 }
 
 impl Spi {
@@ -195,6 +199,14 @@ impl Peripheral for Spi {
                 if self.is_i2s() {
                     self.generate_i2s_audio()
                 } else {
+                    // Late-inject wins: a host response injected after
+                    // the DR write (batch break) replaces the stale latch.
+                    if self.rx_inject_pending {
+                        self.rx_inject_pending = false;
+                        if let Some(b) = sys.spi_take_miso(self.spi_channel()) {
+                            self.rx_buffer = b as u32;
+                        }
+                    }
                     let v = self.rx_buffer;
                     self.rx_buffer = 0;
                     self.rxne = false;
@@ -234,6 +246,19 @@ impl Peripheral for Spi {
                 } else {
                     self.txe = false;
                     let channel = self.spi_channel();
+                    // JS-hosted slave with a dry MISO queue: break the
+                    // batch so the facade drains this transfer, the
+                    // host exchange computes the response, and injects
+                    // it before the guest's DR read (resolved above).
+                    // 8-bit only (16-bit keeps the legacy latch path);
+                    // channels never served by a host never break.
+                    let inject_pending = !self.is_16bits()
+                        && sys.spi_virtual_served(channel)
+                        && sys.spi_miso_len(channel) == 0;
+                    if inject_pending {
+                        crate::system::request_i2c_start_break();
+                    }
+                    self.rx_inject_pending = inject_pending;
                     let device = self.active_device(sys);
                     // TI mode changes only NSS phasing (no edge surface
                     // here); the data path below is shared with Motorola

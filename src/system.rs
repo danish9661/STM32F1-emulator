@@ -421,6 +421,12 @@ pub struct WasmSystem {
     pub event_queue: RefCell<Vec<VmEvent>>,
     /// Injected MISO bytes per SPI channel (virtual device -> MCU).
     pub spi_miso: RefCell<HashMap<u8, Vec<u8>>>,
+    /// Channels a JS host has served via spi_inject_miso (bitmask).
+    /// The SPI DR-write handler batch-breaks on queue-empty writes to
+    /// such channels so the host's per-byte response lands before the
+    /// guest's DR read (without the break the guest reads the stale
+    /// queue head / anchor fallback — SD CMD8 echo shifts by a batch).
+    pub spi_virtual: std::cell::Cell<u32>,
     /// Injected RX bytes per I2C channel (virtual device -> MCU).
     pub i2c_rx: RefCell<HashMap<u8, Vec<u8>>>,
     /// Interrupt-dispatch policy state (batch budget) — shared by every
@@ -446,7 +452,7 @@ impl WasmSystem {
         Self::register_software_spis(&p);
         Self::register_touchscreen_gpios(&p);
         WasmSystem { p, pending_dma: RefCell::new(Vec::new()), absorb_buf: RefCell::new(Vec::new()),
-            event_queue: RefCell::new(Vec::new()), spi_miso: RefCell::new(HashMap::new()),
+            event_queue: RefCell::new(Vec::new()), spi_miso: RefCell::new(HashMap::new()), spi_virtual: std::cell::Cell::new(0),
             i2c_rx: RefCell::new(HashMap::new()), intr: RefCell::new(crate::interrupts::IntrDispatch::default()),
             i2c_dr_hook: Cell::new(false), mpu: MpuState::default(), swd: crate::peripherals::swd::SwdState::default() }
     }
@@ -459,7 +465,7 @@ impl WasmSystem {
         Self::register_software_spis(&p);
         Self::register_touchscreen_gpios(&p);
         WasmSystem { p, pending_dma: RefCell::new(Vec::new()), absorb_buf: RefCell::new(Vec::new()),
-            event_queue: RefCell::new(Vec::new()), spi_miso: RefCell::new(HashMap::new()),
+            event_queue: RefCell::new(Vec::new()), spi_miso: RefCell::new(HashMap::new()), spi_virtual: std::cell::Cell::new(0),
             i2c_rx: RefCell::new(HashMap::new()), intr: RefCell::new(crate::interrupts::IntrDispatch::default()),
             i2c_dr_hook: Cell::new(false), mpu: MpuState::default(), swd: crate::peripherals::swd::SwdState::default() }
     }
@@ -744,7 +750,18 @@ impl WasmSystem {
 
     /// Queue injected MISO bytes for a SPI channel (virtual device -> MCU).
     pub fn spi_inject_miso(&self, channel: u8, bytes: &[u8]) {
+        self.spi_virtual.set(self.spi_virtual.get() | (1u32 << (channel & 31)));
         self.spi_miso.borrow_mut().entry(channel).or_default().extend_from_slice(bytes);
+    }
+
+    /// True once a JS host has served this SPI channel (see spi_virtual).
+    pub fn spi_virtual_served(&self, channel: u8) -> bool {
+        (self.spi_virtual.get() >> (channel & 31)) & 1 != 0
+    }
+
+    /// Number of queued injected MISO bytes for a SPI channel.
+    pub fn spi_miso_len(&self, channel: u8) -> usize {
+        self.spi_miso.borrow().get(&channel).map(|v| v.len()).unwrap_or(0)
     }
 
     /// Pop the next injected MISO byte for a SPI channel, if any.
