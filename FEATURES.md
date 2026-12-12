@@ -7,8 +7,8 @@ build recipe in [AGENTS.md](AGENTS.md) (pinned binaryen `version_132` +
 artifacts). The browser frontend mirrors this engine from
 `src/engines/stm32f1-emu/pkg` and `public/vendor/board-engines/stm32f1-emu/pkg`;
 current mirrored wasm sha256:
-`8e4e712249e9e37c8cf68761a9439773f0b7afed27b5712c15d495508f3c62d6`
-(engine commit `ad32e05` on `test/stm32f1-engfixes`).
+`8836bc25f20f04f53fbc9016c569dbaffcd98bad420bf0101869b991617d5c6c`
+(engine commit `980813e` on `test/stm32f1-engfixes`).
 
 ## Support matrix
 
@@ -156,15 +156,14 @@ accepts host injection (`injectRx`, `injectMiso`, `send`).
 
 ## Known limitations and remaining work
 
-- **SD card file-open (SPI model)**: card init (CMD0/8/41/58), FAT
-  mount, root-dir reads and CMD24 block writes with data-response
-  all work live; `SD.open(path, FILE_WRITE)` still returns false in
-  the guest after the directory-entry flush is accepted
-  (`resp=0x05` received, no further clocks). Divergence is in the
-  guest post-flush path (`openCachedEntry`/truncate era, RAM-only) —
-  traced with the `[SDTX]` transfer log; exact guest return point
-  still to pin down. Model-side FAT image, CRC-16 and emit-order
-  fixes are landed; guest-visible card protocol is otherwise green.
+- **SD card (SPI model)**: card init (CMD0/8/41/58), FAT12/16 volume
+  mount, directory reads, CMD24 block writes with data-response and
+  guest file create/write/read-back all work live (J10: FOPEN_W:1,
+  readback `sdhi`). Fixes landed: FAT image presentation at the
+  model layer, real CRC-16 on read blocks, emit-before-handle write
+  completion, stale-MISO discard + always-break at DR writes in the
+  engine, CS/DC publish buffering/interleaving and stamp-based gap
+  detection in the runner/bridge.
 - **I2S**: no silicon on F103/GD32F103 (see matrix). Bit-banged
   MAX98357/PCM5102 audio works through model pin decode
   (live-verified MAX98357: full-scale frames drive OUT+ >900/1023).
