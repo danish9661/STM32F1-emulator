@@ -764,6 +764,16 @@ impl WasmSystem {
         self.spi_miso.borrow().get(&channel).map(|v| v.len()).unwrap_or(0)
     }
 
+    /// Drop all queued MISO bytes for a channel (stale responses to
+    /// writes the guest never read — hardware overwrites RXBUF unread,
+    /// so stale injections must not head the queue ahead of the
+    /// current write's response at DR-read resolution).
+    pub fn spi_clear_miso(&self, channel: u8) {
+        if let Some(v) = self.spi_miso.borrow_mut().get_mut(&channel) {
+            v.clear();
+        }
+    }
+
     /// Pop the next injected MISO byte for a SPI channel, if any.
     pub fn spi_take_miso(&self, channel: u8) -> Option<u8> {
         let mut m = self.spi_miso.borrow_mut();

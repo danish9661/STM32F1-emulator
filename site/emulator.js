@@ -59,6 +59,10 @@ export function parseIntelHex(text) {
         minAddr = Math.min(minAddr, a);
         maxAddr = Math.max(maxAddr, a + d.length);
     }
+    // Bound the span: a malformed/hostile hex can claim records GBs
+    // apart (type-04 bases); refuse absurd images instead of OOMing
+    // the host (legit F1 firmware spans ≤ 512KB).
+    if (maxAddr - minAddr > 32 * 1024 * 1024) throw new Error('Intel HEX image span too large');
     const out = new Uint8Array(maxAddr - minAddr);
     for (const [a, d] of recs) out.set(d, a - minAddr);
     return { data: out, base: minAddr };

@@ -246,16 +246,20 @@ impl Peripheral for Spi {
                 } else {
                     self.txe = false;
                     let channel = self.spi_channel();
-                    // JS-hosted slave with a dry MISO queue: break the
-                    // batch so the facade drains this transfer, the
-                    // host exchange computes the response, and injects
-                    // it before the guest's DR read (resolved above).
+                    // JS-hosted slave: discard stale queued responses
+                    // (writes the guest never read — hardware overwrites
+                    // RXBUF unread) and break the batch so the facade
+                    // drains this transfer, the host exchange computes
+                    // THIS byte's response, and it lands before the
+                    // guest's DR read (resolved above). Breaking only
+                    // on an empty queue lost the current response
+                    // behind stale FFs accumulated during TX-only
+                    // phases (SD CMD24 status byte read as 0xFF).
                     // 8-bit only (16-bit keeps the legacy latch path);
                     // channels never served by a host never break.
-                    let inject_pending = !self.is_16bits()
-                        && sys.spi_virtual_served(channel)
-                        && sys.spi_miso_len(channel) == 0;
+                    let inject_pending = !self.is_16bits() && sys.spi_virtual_served(channel);
                     if inject_pending {
+                        sys.spi_clear_miso(channel);
                         crate::system::request_i2c_start_break();
                     }
                     self.rx_inject_pending = inject_pending;
