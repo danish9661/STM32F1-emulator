@@ -144,7 +144,7 @@ pub fn set_dma_intr_info(stream_idx: usize, irq: i32, flags: u8) {
 /// Virtual-peripheral transaction events drained by JS via `drain_events()`.
 #[derive(Debug, Clone)]
 pub enum VmEvent {
-    SpiTransfer { channel: u8, tx: Vec<u8>, rx: Vec<u8> },
+    SpiTransfer { channel: u8, tx: Vec<u8>, rx: Vec<u8>, stamp: u64 },
     I2cStart { channel: u8, addr: u8, read: bool },
     I2cWrite { channel: u8, byte: u8 },
     I2cRead { channel: u8 },

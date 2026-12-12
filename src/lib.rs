@@ -432,7 +432,7 @@ pub fn gpio_take_pin_events() -> Vec<u32> {
 
 /// Drain virtual-peripheral transaction events as a flat i32 array.
 /// Encoding (discriminant first):
-///   1 SpiTransfer  [1, channel, txLen, rxLen, tx bytes..., rx bytes...]
+///   1 SpiTransfer  [1, channel, txLen, rxLen, tx bytes..., rx bytes..., stampLo, stampHi]
 ///   2 I2cStart     [2, channel, addr, read]
 ///   3 I2cWrite     [3, channel, byte]
 ///   4 I2cRead      [4, channel]
@@ -462,13 +462,15 @@ pub fn drain_events() -> Vec<i32> {
             let mut out: Vec<i32> = Vec::with_capacity(events.len() * 4);
             for e in &events {
                 match e {
-                    VmEvent::SpiTransfer { channel, tx, rx } => {
+                    VmEvent::SpiTransfer { channel, tx, rx, stamp } => {
                         out.push(1);
                         out.push(*channel as i32);
                         out.push(tx.len() as i32);
                         out.push(rx.len() as i32);
                         for &b in tx { out.push(b as i32); }
                         for &b in rx { out.push(b as i32); }
+                        out.push((*stamp & 0xFFFF_FFFF) as u32 as i32);
+                        out.push(((*stamp >> 32) & 0xFFFF_FFFF) as u32 as i32);
                     }
                     VmEvent::I2cStart { channel, addr, read } => { out.push(2); out.push(*channel as i32); out.push(*addr as i32); out.push(if *read { 1 } else { 0 }); }
                     VmEvent::I2cWrite { channel, byte } => { out.push(3); out.push(*channel as i32); out.push(*byte as i32); }

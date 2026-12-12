@@ -135,7 +135,7 @@ export class SPI {
     /** Queue MISO bytes the MCU reads on this bus (virtual device -> MCU). */
     injectMiso(bytes) { this._mcu._emu.spiInjectMiso(this.ch, Uint8Array.from(bytes)); }
     /** @internal */
-    _transfer(tx, rx) { if (this.onTransfer) this.onTransfer(this.ch, tx, rx); }
+    _transfer(tx, rx, stamp) { if (this.onTransfer) this.onTransfer(this.ch, tx, rx, stamp); }
 }
 
 /**
@@ -377,11 +377,13 @@ export class STM32F1 {
             if (type === 6) { // UartTx [usart, byte]
                 const usart = flat[i++]; const byte = flat[i++];
                 const u = this.usart[usart]; if (u) u._tx(byte);
-            } else if (type === 1) { // SpiTransfer [channel, txLen, rxLen, tx..., rx...]
+            } else if (type === 1) { // SpiTransfer [channel, txLen, rxLen, tx..., rx..., stampLo, stampHi]
                 const ch = flat[i++]; const txLen = flat[i++]; const rxLen = flat[i++];
                 const tx = []; for (let k = 0; k < txLen; k++) tx.push(flat[i++] & 0xFF);
                 const rx = []; for (let k = 0; k < rxLen; k++) rx.push(flat[i++] & 0xFF);
-                const s = this.spi[ch]; if (s) s._transfer(tx, rx);
+                const stampLo = flat[i++] >>> 0; const stampHi = flat[i++] >>> 0;
+                const stamp = stampLo + stampHi * 4294967296;
+                const s = this.spi[ch]; if (s) s._transfer(tx, rx, stamp);
             } else if (type === 2) { // I2cStart [channel, addr, read]
                 const ch = flat[i++]; const addr = flat[i++]; const rd = flat[i++];
                 const bus = this.i2c[ch]; if (bus) bus._start(addr, rd === 1);

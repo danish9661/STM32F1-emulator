@@ -302,7 +302,7 @@ function loop() {
       let i = 0;
       const skipLen = (t, j) => {
         switch (t) {
-          case 1: return 3 + (flat[j+2]||0) + (flat[j+3]||0);
+          case 1: return 5 + (flat[j+2]||0) + (flat[j+3]||0); // + stampLo/Hi
           case 14: case 15: return 12;
           case 16: return 4; case 17: return 6;
           case 18: return 3 + (flat[j+2]||0);

@@ -311,7 +311,14 @@ impl Peripheral for Spi {
                     } else {
                         (vec![value as u8], vec![self.rx_buffer as u8])
                     };
-                    sys.push_event(crate::system::VmEvent::SpiTransfer { channel, tx: tx_bytes, rx: rx_bytes });
+                    // Stamp with the sub-batch effective count (same
+                    // domain as GPIO pin-event tcounts) so JS hosts can
+                    // replay CS/DC pin levels at transfer time — pin
+                    // publishes drain per batch, transfers per DR write,
+                    // and without stamps the model sees end-of-batch
+                    // DC/CS levels for every byte (command bytes read
+                    // as data on ILI9341-class displays).
+                    sys.push_event(crate::system::VmEvent::SpiTransfer { channel, tx: tx_bytes, rx: rx_bytes, stamp: crate::system::effective_instruction_count() });
                 }
             }
              0x0010 => self.crcpr = value,

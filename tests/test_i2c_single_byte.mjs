@@ -49,7 +49,7 @@ function decode(flat) {
     const d = flat[i];
     let len;
     switch (d) {
-      case 1: len = 4 + flat[i + 2] + flat[i + 3]; break;
+      case 1: len = 6 + flat[i + 2] + flat[i + 3]; break; // + stampLo/Hi
       case 2: case 3: case 6: len = 3; break;
       case 4: case 5: case 7: case 9: case 11: case 12: case 13: len = 2; break;
       case 8: case 10: case 16: case 19: case 22: len = 3; break;
